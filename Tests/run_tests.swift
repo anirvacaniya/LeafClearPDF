@@ -7,7 +7,7 @@ import Darwin
 @main
 struct LeafClearTestMain {
     static let testDir = "\(URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().path)/测试用例"
-    static let tmpOut = URL(fileURLWithPath: "/tmp/LeafClearPDF-tests/outputs", isDirectory: true)
+    static let tmpOut = URL(fileURLWithPath: "\(ProcessInfo.processInfo.environment["LEAFCLEAR_TEST_ROOT"] ?? "/tmp/LeafClearPDF-tests")/outputs", isDirectory: true)
 
     static func isDataless(_ path: String) -> Bool {
         var st = stat()
@@ -51,7 +51,311 @@ struct LeafClearTestMain {
         return (gray, w, h)
     }
 
+    /// Small, self-contained fixture. Only the parent Pages node owns Resources.
+    /// The three pages use the same JPEG as a partial image, a scan, and a scan with overprinted text.
+    static func makeMixedFixture(_ url: URL) throws {
+        let jpeg = ScanPipeline.encodeGrayToJPEG(gray: [UInt8](repeating: 140, count: 128 * 128),
+                                                 width: 128, height: 128, quality: 0.9)!
+        var pdf = Data("%PDF-1.4\n".utf8)
+        var offsets: [Int] = []
+        func object(_ body: String, stream: Data? = nil) {
+            offsets.append(pdf.count)
+            pdf.append(contentsOf: "\(offsets.count) 0 obj\n<< \(body)".utf8)
+            if let data = stream {
+                pdf.append(contentsOf: " /Length \(data.count) >>\nstream\n".utf8)
+                pdf.append(data)
+                pdf.append(contentsOf: "\nendstream".utf8)
+            } else {
+                pdf.append(contentsOf: " >>".utf8)
+            }
+            pdf.append(contentsOf: "\nendobj\n".utf8)
+        }
+        object("/Type /Catalog /Pages 2 0 R")
+        object("/Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 /Resources << /XObject << /Im 6 0 R >> /Font << /F 7 0 R >> >>")
+        for id in 8...10 {
+            object("/Type /Page /Parent 2 0 R /MediaBox [0 0 160 160] /Contents \(id) 0 R")
+        }
+        object("/Type /XObject /Subtype /Image /Width 128 /Height 128 /BitsPerComponent 8 /ColorSpace /DeviceGray /Filter /DCTDecode", stream: jpeg)
+        object("/Type /Font /Subtype /Type1 /BaseFont /Helvetica")
+        let scan = "q 160 0 0 160 0 0 cm /Im Do Q"
+        let label = "BT /F 16 Tf 10 130 Td (Invoice) Tj ET"
+        object("", stream: Data("q 80 0 0 80 40 40 cm /Im Do Q 10 10 140 10 re f \(label)".utf8))
+        object("", stream: Data(scan.utf8))
+        object("", stream: Data("\(scan) \(label)".utf8))
+        object("/Title (QA Title) /Author (QA Author) /Subject (QA Subject)")
+        let xref = pdf.count
+        pdf.append(contentsOf: "xref\n0 \(offsets.count + 1)\n0000000000 65535 f \n".utf8)
+        for offset in offsets { pdf.append(contentsOf: String(format: "%010d 00000 n \n", offset).utf8) }
+        pdf.append(contentsOf: "trailer\n<< /Size \(offsets.count + 1) /Root 1 0 R /Info 11 0 R >>\nstartxref\n\(xref)\n%%EOF\n".utf8)
+        try pdf.write(to: url)
+    }
+
+    static func verifyExportRegressions() throws {
+        let source = tmpOut.appendingPathComponent("mixed.pdf")
+        try makeMixedFixture(source)
+        let testPages = CGPDFDocument(source as CFURL)!
+        for i in 1...3 {
+            assertTrue((lc_copy_page_scan(testPages.page(at: i)!) != nil) == (i == 2), "28: visibility guard on page \(i)")
+        }
+        let bookmark = BookmarkItem(id: "a", title: "First", page: 1, level: 0)
+        print("\n[Test 28] Mixed content and inherited resources")
+        let extract = try ImageExtractor.extract(from: source, to: tmpOut.appendingPathComponent("inherited"))
+        assertTrue(extract.jpegCount >= 1 && extract.items.first?.width == 128, "28: Missing inherited image")
+        let mixed = tmpOut.appendingPathComponent("mixed-out.pdf")
+        var direct = 0
+        _ = try ScanPipeline.quickCompressPDF(sourceURL: source, outputURL: mixed, options: CompressOptions(), bookmarks: [bookmark]) { _, _, note in
+            if note.contains("原生 JPEG 直通") { direct += 1 }
+        }
+        let doc = PDFDocument(url: mixed)!
+        assertTrue(doc.pageCount == 3 && direct == 1, "28: Only the unadorned full-page image can pass through")
+        for p in [0, 2] {
+            assertTrue(doc.page(at: p)?.string?.contains("Invoice") == true, "28: Text lost on page \(p + 1)")
+        }
+        let (gray, w, h) = renderPageGray(mixed, page: 1, dpi: 72)!
+        assertTrue(gray[80*w + 15] > 245 && gray[(h-15)*w + 80] < 20 && (110...170).contains(gray[80*w + 80]),
+                   "28: Partial image placement or vector mark changed")
+        let (scan, _, _) = renderPageGray(mixed, page: 2, dpi: 72)!
+        assertTrue((110...170).contains(scan[80*w + 15]), "28: Missing scan in mixed document")
+
+        print("\n[Test 29] 1-bit pass-through preserves isolated pixels")
+        var pixels = [UInt8](repeating: 255, count: 160*160)
+        for x in stride(from: 10, through: 100, by: 10) { pixels[80*160 + x] = 0 }
+        let data = try ScanPipeline.encodeJBIG2(binarized: pixels, width: 160, height: 160, lossy: false)
+        let dots = tmpOut.appendingPathComponent("dots.pdf")
+        let dotPage = PDFOutputPage(pageWidthPt: 160, pageHeightPt: 160, image: .jbig2(data: data, width: 160, height: 160))
+        try NativePDFWriter.write(pages: [dotPage], bookmarks: [], to: dots)
+        for codec in ["jbig2_lossless", "ccitt_g4"] {
+            var options = CompressOptions()
+            options.codec = codec
+            options.denoise = true
+            let result = tmpOut.appendingPathComponent("dots-\(codec).pdf")
+            _ = try ScanPipeline.quickCompressPDF(sourceURL: dots, outputURL: result, options: options, bookmarks: [])
+            let cg = CGPDFDocument(result as CFURL)!
+            let unpacked = ScanPipeline.extractStandalone1BitImage(from: cg.page(at: 1)!)
+            assertTrue(unpacked?.gray == pixels, "29: \(codec) altered original samples")
+        }
+
+        print("\n[Test 30] Tiny crops at bottom and right edges")
+        let fractional = ScanPipeline.cropBounds(w: 10, h: 10, rect: NormalizedRect(x: 0.14, y: 0.16, w: 0.32, h: 0.38))
+        assertTrue(fractional == (1, 2, 4, 3), "30: round both endpoints")
+        let corner = NormalizedRect(x: 0.975, y: 0.975, w: 0.025, h: 0.025)
+        let (a, cw, ch) = ScanPipeline.cropGray(Array(0...15), w: 4, h: 4, rect: corner)
+        assertTrue(a == [15] && cw == 1 && ch == 1, "30: Crop escaped the final row")
+        var opts = ScanExportOptions()
+        opts.crop = corner
+        opts.dpi = 72
+        for mode in ["mono", "orig"] {
+            opts.mode = mode
+            let page = try ScanPipeline.processSinglePage(pdfURL: source, pageNumber: 1, options: opts)
+            assertTrue(page.pageWidthPt == 4 && page.pageHeightPt == 4, "30: Wrong small crop size")
+        }
+
+        print("\n[Test 31] Reordered full-document bookmarks and PDF metadata")
+        let reordered = tmpOut.appendingPathComponent("reordered.pdf")
+        opts = ScanExportOptions()
+        opts.pageRange = "3,1,2"
+        _ = try ScanPipeline.exportProcessedPDF(sourceURL: source, outputURL: reordered, options: opts, bookmarks: [bookmark])
+        let reread = DocumentStore.extractBookmarks(from: PDFDocument(url: reordered))
+        assertTrue(reread.first?.page == 2, "31: Reordered bookmark did not move")
+        let saved = tmpOut.appendingPathComponent("metadata.pdf")
+        try BookmarkEngine.saveBookmarks(sourceURL: source, destinationURL: saved, bookmarks: [bookmark])
+        let attrs = PDFDocument(url: saved)?.documentAttributes
+        assertTrue(attrs?[PDFDocumentAttribute.titleAttribute] as? String == "QA Title" && attrs?[PDFDocumentAttribute.authorAttribute] as? String == "QA Author" &&
+                   attrs?[PDFDocumentAttribute.subjectAttribute] as? String == "QA Subject", "31: Bookmark export lost metadata")
+
+        print("\n[Test 32] Partial filenames never replace existing files")
+        let old = Data("keep me".utf8)
+        for ext in ["pdf", "txt"] {
+            let existing = tmpOut.appendingPathComponent("stop_partial.\(ext)")
+            let output = tmpOut.appendingPathComponent("stop.\(ext)")
+            try old.write(to: existing)
+            if ext == "pdf" {
+                let token = TaskCancelToken()
+                let partial = try ScanPipeline.exportProcessedPDF(sourceURL: source, outputURL: output, options: opts,
+                    bookmarks: [], cancelToken: token, allowPartialOnCancel: true) { done, _, _ in
+                    if done == 1 { token.cancel() }
+                }
+                assertTrue(partial.wasPartial && partial.outputPath.hasSuffix("stop_partial_2.pdf"), "32: Partial name collision")
+                let second = TaskCancelToken()
+                let res = try ScanPipeline.quickCompressPDF(sourceURL: source, outputURL: output, options: CompressOptions(),
+                    bookmarks: [], cancelToken: second, allowPartialOnCancel: true) { done, _, _ in
+                    if done == 1 { second.cancel() }
+                }
+                assertTrue(res.wasPartial && res.outputPath.hasSuffix("stop_partial_3.pdf"), "32: Second collision")
+            } else {
+                let url = try ScanPipeline.writeExport(to: output, partial: true) { try Data("new".utf8).write(to: $0) }
+                assertTrue(url.lastPathComponent == "stop_partial_2.txt", "32: Text collision")
+            }
+            assertTrue(try Data(contentsOf: existing) == old, "32: Existing file overwritten")
+        }
+    }
+
+    static func verifyWebRegressions() throws {
+        let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures")
+        print("[Test 33] Form, attachment, destination, labels and outline preservation")
+        let source = fixtures.appendingPathComponent("custom.pdf")
+        let bookmarks = [BookmarkItem(id: "b", title: "测试", page: 2, level: 0)]
+        for editing in [true,false] {
+            let target = tmpOut.appendingPathComponent("catalog-\(editing).pdf")
+            if editing {
+                try BookmarkEngine.saveBookmarks(sourceURL: source, destinationURL: target, bookmarks: bookmarks)
+            } else {
+                _ = try ScanPipeline.quickCompressPDF(sourceURL: source, outputURL: target, options: CompressOptions(), bookmarks: bookmarks)
+            }
+            let pdf = CGPDFDocument(target as CFURL)!
+            let cat = pdf.catalog!
+            var names: CGPDFDictionaryRef?, form: CGPDFDictionaryRef?, labels: CGPDFDictionaryRef?
+            var fields: CGPDFArrayRef?, entry: CGPDFDictionaryRef?
+            assertTrue(CGPDFDictionaryGetDictionary(cat,"AcroForm",&form) &&
+                       CGPDFDictionaryGetArray(form!,"Fields",&fields) && CGPDFArrayGetCount(fields!)==1, "AcroForm lost")
+            assertTrue(CGPDFDictionaryGetDictionary(cat,"Names",&names) &&
+                       CGPDFDictionaryGetDictionary(names!,"EmbeddedFiles",&entry) &&
+                       CGPDFDictionaryGetDictionary(names!,"Dests",&entry), "Attachment or destination lost")
+            assertTrue(CGPDFDictionaryGetDictionary(cat,"PageLabels",&labels), "Page labels lost")
+            assertTrue(DocumentStore.extractBookmarks(from: PDFDocument(url: target)).first?.page == 2, "Wrong bookmark target")
+        }
+        print("[Test 34] Image embedded only in stamp appearance")
+        let images = try ImageExtractor.extract(from: fixtures.appendingPathComponent("pictures.pdf"),
+            to: tmpOut.appendingPathComponent("stamp"), minSize: 0)
+        assertTrue(images.totalExtracted == 5 && images.items.contains { $0.width == 96 } && images.failedCount == 0, "Stamp not extracted")
+        print("[Test 35] Automatic layout on unvisited pages, without pre-analysis")
+        var options = ScanExportOptions()
+        options.mixedLayout = true
+        options.pageRange = "1-5"
+        let output = tmpOut.appendingPathComponent("auto-layout.pdf")
+        _ = try ScanPipeline.exportProcessedPDF(sourceURL: URL(fileURLWithPath: "\(testDir)/图像区域检测测试.pdf"),
+            outputURL: output, options: options, bookmarks: [])
+        let pdf = CGPDFDocument(output as CFURL)!
+        for i in 1...5 {
+            var count = 0
+            ScanPipeline.walkImageXObjects(in: pdf.page(at: i)!.dictionary!, maxDepth: 2) { _, dict in
+                var filter: UnsafePointer<CChar>?
+                if CGPDFDictionaryGetName(dict,"Filter",&filter), let filter, String(cString:filter)=="DCTDecode" { count += 1 }
+            }
+            assertTrue(count == (i <= 2 ? 2 : 1), "Missing JPEG layer on page \(i)")
+        }
+    }
+
+    static func verifyDocumentSafety() throws {
+        let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures")
+        let plain = fixtures.appendingPathComponent("features.pdf")
+        let encrypted = fixtures.appendingPathComponent("encrypted.pdf")
+        let signed = fixtures.appendingPathComponent("signed.pdf")
+        let store = DocumentStore.shared
+        print("[Test 36] Encrypted preview, password errors and cache teardown")
+        for password: String? in [nil, "wrong"] {
+            do {
+                _ = try store.open(url: encrypted, password: password)
+                assertTrue(false, "36: locked document opened")
+            } catch DocumentStore.OpenError.passwordRequired where password == nil {
+            } catch DocumentStore.OpenError.wrongPassword where password != nil {}
+        }
+        let unlocked = try store.open(url: encrypted, password: "test-preview")
+        assertTrue(unlocked.pageCount == 3, "36: encrypted page count")
+        for p in 1...3 {
+            let a = store.renderCGImage(docId: unlocked.docId, page: p, dpi: 72, options: ScanExportOptions(), compareOriginal: true)
+            assertTrue(a?.width == (p == 2 ? 600 : 300), "36: unlocked worker failed")
+        }
+        store.close(docId: unlocked.docId)
+        assertTrue(store.renderCGImage(docId: unlocked.docId, page: 1, dpi: 72, options: ScanExportOptions(), compareOriginal: true) == nil, "36: closed preview persisted")
+
+        print("[Test 37] Signed and encrypted documents remain intact")
+        for source in [signed, encrypted] {
+            let file = tmpOut.appendingPathComponent(source.lastPathComponent)
+            let before = try Data(contentsOf: source)
+            try before.write(to: file)
+            if source == signed {
+                let info = try store.open(url: file)
+                assertTrue(store.entry(for: info.docId)?.hasSignature == true, "37: did not detect signed field")
+                store.close(docId: info.docId)
+            }
+            for operation in 0..<3 {
+                do {
+                    if operation == 0 {
+                        try BookmarkEngine.saveBookmarks(sourceURL: file, destinationURL: file, bookmarks: [])
+                    } else if operation == 1 {
+                        _ = try ScanPipeline.quickCompressPDF(sourceURL: file, outputURL: file, options: CompressOptions(), bookmarks: [])
+                    } else {
+                        _ = try ScanPipeline.exportProcessedPDF(sourceURL: file, outputURL: file, options: ScanExportOptions(), bookmarks: [])
+                    }
+                    assertTrue(false, "37: unsafe rewrite")
+                } catch DocumentStore.OpenError.signed where source == signed {
+                } catch DocumentStore.OpenError.encrypted where source == encrypted {}
+                assertTrue(try Data(contentsOf: file) == before, "37: protected bytes changed")
+            }
+        }
+        print("[Test 38] XYZ, GoTo, URL, named destinations, form fields and annotation geometry")
+        var bms = DocumentStore.extractBookmarks(from: PDFDocument(url: plain))
+        assertTrue(bms.count == 4, "38: outline count")
+        let optimized = tmpOut.appendingPathComponent("features-optimized.pdf")
+        let edited = tmpOut.appendingPathComponent("features-edited.pdf")
+        _ = try ScanPipeline.quickCompressPDF(sourceURL: plain, outputURL: optimized, options: CompressOptions(), bookmarks: bms)
+        bms[0].title = "Renamed"
+        bms[0].page = 3
+        try BookmarkEngine.saveBookmarks(sourceURL: plain, destinationURL: edited, bookmarks: bms)
+        for file in [edited, optimized] {
+            let doc = PDFDocument(url: file)!
+            let read = DocumentStore.extractBookmarks(from: doc)
+            assertTrue(read.count == 4 && read.first?.page == (file == edited ? 3 : 1), "38: page destination")
+            let action = doc.outlineRoot?.child(at: 1)?.action as? PDFActionURL
+            assertTrue(action?.url?.absoluteString == "https://example.org/outline", "38: lost URI")
+            let page = doc.page(at: 1)!
+            let scale: CGFloat = file == edited ? 1 : 0.5
+            let link = page.annotations.first { $0.type == "Link" }
+            assertTrue(page.annotations.count == 6 && link?.bounds.width == 140 * scale, "38: annotations")
+            assertTrue(page.annotations.first(where: { $0.fieldName == "contact" })?.widgetStringValue == "Leaf", "38: form field")
+        }
+        // Moving a named bookmark must not change other users of that name.
+        let shifted = tmpOut.appendingPathComponent("features-retargeted.pdf")
+        let resized = tmpOut.appendingPathComponent("features-resized.pdf")
+        for i in [0, 2, 3] { bms[i].page = 2 }
+        try BookmarkEngine.saveBookmarks(sourceURL: plain, destinationURL: shifted, bookmarks: bms)
+        _ = try ScanPipeline.quickCompressPDF(sourceURL: shifted, outputURL: resized, options: CompressOptions(), bookmarks: bms)
+        for file in [shifted, resized] {
+            let read = DocumentStore.extractBookmarks(from: PDFDocument(url: file))
+            assertTrue(read.count == 4 && [0,2,3].allSatisfy { read[$0].page == 2 }, "38: moved target")
+        }
+        print("[Test 39] Concurrent exports and cancellation isolation")
+        let stopped = TaskCancelToken()
+        stopped.cancel()
+        let untouched = tmpOut.appendingPathComponent("cancel-safe.pdf")
+        let original = Data("unchanged".utf8)
+        try original.write(to: untouched)
+        do {
+            _ = try ScanPipeline.exportProcessedPDF(sourceURL: plain, outputURL: untouched, options: ScanExportOptions(), bookmarks: [], cancelToken: stopped, allowPartialOnCancel: true)
+            assertTrue(false, "39: pre-cancel not honored")
+        } catch { assertTrue((error as NSError).code == 999, "39: wrong error") }
+        assertTrue(try Data(contentsOf: untouched) == original, "39: canceled export replaced destination")
+        DispatchQueue.concurrentPerform(iterations: 6) { i in
+            autoreleasepool {
+                let token = TaskCancelToken()
+                let dest = tmpOut.appendingPathComponent("parallel-\(i).pdf")
+                let partial = i % 2 == 0
+                let source = partial ? plain : fixtures.appendingPathComponent("pictures.pdf")
+                do {
+                    let result = try ScanPipeline.quickCompressPDF(sourceURL: source, outputURL: dest, options: CompressOptions(), bookmarks: [], cancelToken: token, allowPartialOnCancel: true) { done,_,_ in
+                        if partial && done == 1 { token.cancel() }
+                    }
+                    let expected = partial ? 1 : CGPDFDocument(source as CFURL)!.numberOfPages
+                    let pdf = CGPDFDocument(URL(fileURLWithPath: result.outputPath) as CFURL)
+                    assertTrue(result.wasPartial == partial && pdf?.numberOfPages == expected && result.pageCount == expected, "39: concurrent export crossed documents")
+                } catch { assertTrue(false, "39: \(error)") }
+            }
+        }
+    }
+
     static func main() throws {
+        setbuf(stdout, nil)
+        if let mode = CommandLine.arguments.dropFirst().first {
+            try FileManager.default.createDirectory(at: tmpOut, withIntermediateDirectories: true)
+            if mode == "--corpus" { try runCorpus(); return }
+            if mode == "--stress" { try runStress(); return }
+        }
+        if CommandLine.arguments.contains("--safety") {
+            try FileManager.default.createDirectory(at: tmpOut, withIntermediateDirectories: true)
+            try verifyDocumentSafety()
+            return
+        }
         try? FileManager.default.removeItem(at: tmpOut)
         try? FileManager.default.createDirectory(at: tmpOut, withIntermediateDirectories: true)
         defer {
@@ -79,6 +383,8 @@ struct LeafClearTestMain {
             let lossyURL = tmpOut.appendingPathComponent("out_lossy.pdf")
 
             var compOpts = CompressOptions()
+            // Exercise explicit raster compression, including the lossy/lossless size comparison.
+            compOpts.passThroughLossless = false
             compOpts.codec = "jbig2_lossless"
             compOpts.dpi = 150
             compOpts.denoise = true
@@ -197,7 +503,7 @@ struct LeafClearTestMain {
             print("  orig[0]=\(origBMs[0].page), shifted[0]=\(shifted[0].page), verify[0]=\(verifyBMs.first?.page ?? -1)")
             assertTrue(verifyBMs.count == 41, "Saved bookmark count mismatch: \(verifyBMs.count)")
             assertTrue(verifyBMs[0].page == shifted[0].page, "Shifted bookmark page mismatch")
-            print("  Verified 41 bookmarks text round-trip + lossless PDFKit write-back.")
+            print("  Verified 41 bookmarks text round-trip + object-level PDF write-back.")
             DocumentStore.shared.close(docId: docInfo.docId)
         }
 
@@ -346,17 +652,20 @@ struct LeafClearTestMain {
             ptOpts.codec = "jbig2_lossless"
             ptOpts.keepBookmarks = true
 
-            var jpegLogs = 0
+            var preservedLogs = 0
             let ptJpegOut = tmpOut.appendingPathComponent("out_passthrough_jpeg.pdf")
             let res9a = try ScanPipeline.quickCompressPDF(sourceURL: regionPDF, outputURL: ptJpegOut, options: ptOpts, bookmarks: []) { _, _, msg in
-                if msg.contains("原生 JPEG 直通") { jpegLogs += 1 }
+                if msg.contains("保留完整 PDF 页面") { preservedLogs += 1 }
             }
-            assertTrue(res9a.pageCount > 0 && jpegLogs >= 1, "Expected native JPEG pass-through on 图像区域检测测试.pdf (got \(jpegLogs))")
+            // These scans contain a searchable OCR layer in addition to the JPEG.
+            assertTrue(res9a.pageCount > 0 && preservedLogs >= 1, "Expected complete pages with OCR")
+            let originalText = PDFDocument(url: regionPDF)?.page(at: 0)?.string
+            assertTrue(originalText?.isEmpty == false && PDFDocument(url: ptJpegOut)?.page(at: 0)?.string == originalText, "9: OCR layer changed")
             let (g9a, rw9a, rh9a) = renderPageGray(ptJpegOut, page: 1, dpi: 72)!
             let lum9a = g9a.reduce(0.0) { $0 + Double($1) } / Double(rw9a * rh9a)
             assertTrue(lum9a > 20.0 && lum9a < 254.9, "JPEG pass-through rendered page invalid")
-            print(String(format: "  JPEG pass-through: %d pages (%d direct JPEG), %.1f KB in %.1f ms",
-                         res9a.pageCount, jpegLogs, Double(res9a.outputBytes) / 1024.0, res9a.elapsedMs))
+            print(String(format: "  JPEG + OCR: %d pages (%d preserved), %.1f KB in %.1f ms",
+                         res9a.pageCount, preservedLogs, Double(res9a.outputBytes) / 1024.0, res9a.elapsedMs))
 
             var monoLogs = 0
             let ptMonoOut = tmpOut.appendingPathComponent("out_passthrough_1bit.pdf")
@@ -1005,7 +1314,7 @@ struct LeafClearTestMain {
                     logs.append(msg)
                 }
                 let pageLogs = logs.filter { $0.contains("页：") }
-                assertTrue(res22.pageCount == 7 && pageLogs.count == 7 && pageLogs.allSatisfy { $0.contains("回退重采样") },
+                assertTrue(res22.pageCount == 7 && pageLogs.count == 7 && pageLogs.allSatisfy { $0.contains("保留完整 PDF 页面") },
                            "22: Multi-image/SMask IA page must NOT take single-image pass-through")
             }
             if !isDataless(bmPDF.path) {
@@ -1073,6 +1382,14 @@ struct LeafClearTestMain {
                 u32(UInt32(cdSize)); u32(UInt32(cdOff)); u16(0)
                 return zip
             }
+
+            let localZip = tmpOut.appendingPathComponent("model-alias.zip")
+            let modelDir = tmpOut.appendingPathComponent("alias-test", isDirectory: true)
+            try FileManager.default.createDirectory(at: modelDir, withIntermediateDirectories: true)
+            try makeZip(entryName: "model/model.mil", payload: Data("ok".utf8)).write(to: localZip)
+            try ModelManager.extractZipArchive(localZip, to: modelDir.resolvingSymlinksInPath())
+            assertTrue(FileManager.default.fileExists(atPath: modelDir.appendingPathComponent("model/model.mil").path),
+                       "24: Model extraction failed under canonical temp path")
 
             let evilZip = tmpOut.appendingPathComponent("evil_zipslip.zip")
             try makeZip(entryName: "../evil_escape.txt", payload: Data("pwn".utf8)).write(to: evilZip)
@@ -1172,6 +1489,9 @@ struct LeafClearTestMain {
             print("  Verified streaming ImageExtractor (21 items) and atomic NativePDFWriter overwrite.")
         }
 
-        print("\nALL 27 LEAFCLEAR PDF NATIVE ENGINE TESTS PASSED.")
+        try verifyExportRegressions()
+        try verifyWebRegressions()
+        try verifyDocumentSafety()
+        print("\nALL 39 LEAFCLEAR PDF NATIVE ENGINE TESTS PASSED.")
     }
 }

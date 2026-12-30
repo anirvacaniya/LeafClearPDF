@@ -1,0 +1,2 @@
+# Preserve PDF byte offsets and signature ranges across checkouts.
+Tests/Fixtures/*.pdf binary

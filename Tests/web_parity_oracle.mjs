@@ -5,12 +5,12 @@ import path from 'path';
 import { spawn, execFileSync } from 'child_process';
 import crypto from 'crypto';
 
-const WEB_DIR = fs.existsSync(fileURLToPath(new URL('../Legacy/Web', import.meta.url)))
-  ? fileURLToPath(new URL('../Legacy/Web', import.meta.url))
-  : fileURLToPath(new URL('../Legacy', import.meta.url));
-const TEST_DIR = fileURLToPath(new URL('../测试用例', import.meta.url));
-const OUT_ROOT = '/tmp/lc_parity_work/web';
-const DL_DIR = '/tmp/lc_parity_work/downloads';
+const root = fileURLToPath(new URL('../', import.meta.url));
+const work = process.env.LEAFCLEAR_PARITY_ROOT || '/tmp/lc_parity_work';
+const WEB_DIR = path.join(root, 'Legacy');
+const TEST_DIR = path.join(root, '测试用例');
+const OUT_ROOT = path.join(work, 'web');
+const DL_DIR = path.join(work, 'downloads');
 
 function sampleChromeTreeRssMB(userDataDir) {
   try {
@@ -322,7 +322,7 @@ async function runAll() {
         await new Promise(r => setTimeout(r, 250));
       }
       const origItems = await cdp.eval(`docs[0].items.map(x => ({ title: x.title, level: x.level, page: x.page }))`, false);
-      const pageCount = await cdp.eval(`docs[0].pages`, false);
+      const pageCount = await cdp.eval(`docs[0].pdfjs.numPages`, false);
 
       // Test C3: parseTextBookmarks on tricky edge cases
       const trickyText = [

@@ -3,16 +3,19 @@ set -euo pipefail
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-OUT="/tmp/lc_parity_work"
+OUT="$(mktemp -d /tmp/lc_parity_work.XXXXXX)"
+export LEAFCLEAR_PARITY_ROOT="$OUT"
 mkdir -p "$OUT"
 
 echo "==> Step 1/3: Running original 4 HTML web apps in headless Chrome (CDP)..."
 node "$ROOT/Tests/web_parity_oracle.mjs"
 
 echo "==> Step 2/3: Compiling native C + Swift parity comparator..."
-clang -O3 -mcpu=native -c "$ROOT/Engine/NativeCore/k_mt.c" -o "$OUT/k_mt.o"
-clang -O3 -mcpu=native -c "$ROOT/Engine/NativeCore/image_dsp.c" -o "$OUT/image_dsp.o"
-swiftc -O \
+source "$ROOT/Engine/NativeCore/compile_scan.sh"
+clang -O3 -c "$ROOT/Engine/NativeCore/k_mt.c" -o "$OUT/k_mt.o"
+clang -O3 -c "$ROOT/Engine/NativeCore/image_dsp.c" -o "$OUT/image_dsp.o"
+compile_scan "$OUT/scan_image.o"
+swiftc -target "$LEAFCLEAR_TARGET" -O \
   -import-objc-header "$ROOT/Engine/NativeCore/LeafClearBridge.h" \
   "$ROOT/Engine/HardwareAccel.swift" \
   "$ROOT/Engine/ModelManager.swift" \
@@ -20,6 +23,7 @@ swiftc -O \
   "$ROOT/Engine/RegionDetector.swift" \
   "$ROOT/Engine/DocumentStore.swift" \
   "$ROOT/Engine/PDFRawJBIG2Reader.swift" \
+  "$ROOT/Engine/PDFObjectEditor.swift" \
   "$ROOT/Engine/PDFWriter.swift" \
   "$ROOT/Engine/BookmarkEngine.swift" \
   "$ROOT/Engine/ImageExtractor.swift" \
@@ -29,6 +33,7 @@ swiftc -O \
   "$ROOT/Tests/web_parity_compare.swift" \
   "$OUT/k_mt.o" \
   "$OUT/image_dsp.o" \
+  "$OUT/scan_image.o" ${JPEG_ARCHIVE:+"$JPEG_ARCHIVE"} \
   -framework Foundation \
   -framework CoreGraphics \
   -framework ImageIO \

@@ -7,8 +7,8 @@ import CryptoKit
 @main
 enum ParityMain {
     static let testDir = "\(URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().path)/测试用例"
-    static let webRoot = "/tmp/lc_parity_work/web"
-    static let natRoot = "/tmp/lc_parity_work/native"
+    static let webRoot = "\(ProcessInfo.processInfo.environment["LEAFCLEAR_PARITY_ROOT"] ?? "/tmp/lc_parity_work")/web"
+    static let natRoot = "\(ProcessInfo.processInfo.environment["LEAFCLEAR_PARITY_ROOT"] ?? "/tmp/lc_parity_work")/native"
 
     static func sha256(_ data: Data) -> String {
         let digest = SHA256.hash(data: data)
@@ -143,7 +143,7 @@ enum ParityMain {
         let avgTolF1: Double
     }
 
-    static func comparePDFVisual(webPath: String, natPath: String, maxPages: Int = 5) -> VisualMetrics {
+    static func comparePDFVisual(webPath: String, natPath: String, maxPages: Int = Int.max) -> VisualMetrics {
         guard let dWeb = PDFDocument(url: URL(fileURLWithPath: webPath)),
               let dNat = PDFDocument(url: URL(fileURLWithPath: natPath)) else {
             return VisualMetrics(pagesCompared: 0, webMeanLum: 0, natMeanLum: 0, meanLumDelta: 999, webDarkPct: 0, natDarkPct: 0, darkPctDelta: 999, avgPSNR: 0, avgNCC: 0, avgBinAgree: 0, avgTolF1: 0)
@@ -162,7 +162,9 @@ enum ParityMain {
             let w = 800
             let h = max(100, Int((Double(w) * Double(box.height) / max(1.0, Double(box.width))).rounded()))
             guard let a = renderPageGray(doc: dWeb, index: i, width: w, height: h),
-                  let b = renderPageGray(doc: dNat, index: i, width: w, height: h) else { continue }
+                  let b = renderPageGray(doc: dNat, index: i, width: w, height: h) else {
+                preconditionFailure("Unable to render page \(i + 1) of \(webPath) or \(natPath)")
+            }
             let count = w * h
             var sA = 0.0, sB = 0.0, dA = 0, dB = 0, mse = 0.0, agree = 0
             for p in 0..<count {
@@ -220,7 +222,7 @@ enum ParityMain {
             }
             let rec = dA > 0 ? Double(tpA) / Double(dA) : 1.0
             let prec = dB > 0 ? Double(tpB) / Double(dB) : 1.0
-            let f1 = (rec + prec) > 1e-9 ? (2.0 * rec * prec / (rec + prec)) * 100.0 : 100.0
+            let f1 = (rec + prec) > 1e-9 ? (2.0 * rec * prec / (rec + prec)) * 100.0 : 0.0
 
             sumWebMean += mA; sumNatMean += mB
             sumWebDark += Double(dA) * 100.0 / Double(count)
@@ -335,13 +337,14 @@ enum ParityMain {
                        imgW.w == imgN.w && imgW.h == imgN.h {
                         var diffCount = 0
                         for k in 0..<imgW.rgba.count {
-                            if abs(Int(imgW.rgba[k]) - Int(imgN.rgba[k])) > 1 { diffCount += 1 }
+                            if imgW.rgba[k] != imgN.rgba[k] { diffCount += 1 }
                         }
                         if diffCount == 0 { pixelExact += 1 }
                     }
                 }
             }
 
+            precondition(dimMatch == pairCount && extMatch == pairCount && pixelExact == max(webItems.count,natRes.items.count), "Extracted pixel mismatch")
             let webExts = Dictionary(grouping: webItems, by: { ($0["ext"] as! String).lowercased() }).mapValues { $0.count }
             let natExts = Dictionary(grouping: natRes.items, by: { URL(fileURLWithPath: $0.path).pathExtension.lowercased() }).mapValues { $0.count }
 
@@ -416,6 +419,8 @@ enum ParityMain {
                 else { c2Diffs.append("#\(i): Web=(\(w.title), L\(w.level), p\(w.page)) vs Nat=(\(n.title), L\(n.level), p\(n.page))") }
             }
         }
+        let bookmarkVisual = comparePDFVisual(webPath: webBmPdfPath, natPath: natBmPdfPath)
+        print("  Bookmark page comparison: \(bookmarkVisual.pagesCompared) pages, agreement=\(bookmarkVisual.avgBinAgree)")
         let c2InspWeb = inspectPDF(path: webBmPdfPath)
         let c2InspNat = inspectPDF(path: natBmPdfPath)
         print("[C2 Offset+2 Writeback] ReadBack Web=\(readBackWeb.count) vs Nat=\(readBackNat.count) | ExactMatch=\(c2Exact)/\(readBackWeb.count) | Pages: \(c2InspWeb.pageCount) vs \(c2InspNat.pageCount) | UseOutlines: \(c2InspWeb.hasUseOutlines) vs \(c2InspNat.hasUseOutlines) | Time=\(natBmMs)ms")
@@ -441,17 +446,19 @@ enum ParityMain {
             let wTitle = i < webParsedEdge.count ? (webParsedEdge[i]["title"] as! String) : ""
             let wLevel = i < webParsedEdge.count ? (webParsedEdge[i]["level"] as! Int) : -1
             let wPage = i < webParsedEdge.count ? (webParsedEdge[i]["page"] as! Int) : -1
-            // Intentional v2.3+ improvement: 2-space indent maps to level=1 (old HTML only supported Tab -> level=0)
-            let expectedLevel = (i == 3 && wTitle == "两空格二级 8") ? 1 : wLevel
             let eq = (i < webParsedEdge.count && i < natEdgeRes.items.count &&
                       wTitle == natEdgeRes.items[i].title &&
-                      expectedLevel == natEdgeRes.items[i].level &&
+                      wLevel == natEdgeRes.items[i].level &&
                       wPage == natEdgeRes.items[i].page)
             if eq { c3Exact += 1 }
-            let tag = (expectedLevel != wLevel && eq) ? "== (2-space L1 parity OK)" : (eq ? "==" : "!=")
+            let tag = eq ? "==" : "!="
             print("  #\(i) \(tag): Web=\(wStr) | Nat=\(nStr)")
         }
 
+        precondition(c3Exact == max(webParsedEdge.count,natEdgeRes.items.count), "Text parser mismatch")
+        precondition(c1Exact == max(webOrigItems.count,natOrigItems.count), "Initial outline mismatch")
+        precondition(c2Exact == max(readBackWeb.count,readBackNat.count) && c2InspWeb.hasUseOutlines == c2InspNat.hasUseOutlines, "Outline write-back mismatch")
+        precondition(bookmarkVisual.pagesCompared == max(c2InspWeb.pageCount,c2InspNat.pageCount), "Missing bookmark page")
         let webJsonData = try! Data(contentsOf: URL(fileURLWithPath: webBmJsonPath))
         let webJsonImportedByNat = try! BookmarkEngine.decodeJSON(webJsonData, maxPage: maxPg)
         let natJsonData = try! BookmarkEngine.encodeJSON(natOrigItems, source: "书签")
@@ -459,7 +466,9 @@ enum ParityMain {
         let natJsonObj = try! JSONSerialization.jsonObject(with: natJsonData) as! [String: Any]
         print("[C4 JSON Export] Web keys=\(Array(webJsonObj.keys).sorted()) vs Nat keys=\(Array(natJsonObj.keys).sorted()) | Nat decoded Web JSON count=\(webJsonImportedByNat.count)")
 
+        precondition(Set(webJsonObj.keys) == Set(natJsonObj.keys) && webJsonImportedByNat.count == natOrigItems.count, "JSON mismatch")
         report["bookmarks"] = [
+            "pageAgreement": bookmarkVisual.avgBinAgree,
             "c1WebCount": webOrigItems.count, "c1NatCount": natOrigItems.count, "c1Exact": c1Exact,
             "c2WebCount": readBackWeb.count, "c2NatCount": readBackNat.count, "c2Exact": c2Exact,
             "c2WebPages": c2InspWeb.pageCount, "c2NatPages": c2InspNat.pageCount,
@@ -496,7 +505,6 @@ enum ParityMain {
             var opt = CompressOptions()
             opt.codec = codec
             opt.denoise = lossy
-            opt.dpi = 200.0
             opt.uniformWidth = true
             opt.keepBookmarks = true
             opt.passThroughLossless = true
@@ -514,7 +522,11 @@ enum ParityMain {
 
             let iw = inspectPDF(path: webPath)
             let inat = inspectPDF(path: natPath)
-            let vis = comparePDFVisual(webPath: webPath, natPath: natPath, maxPages: 5)
+            let vis = comparePDFVisual(webPath: webPath, natPath: natPath)
+            precondition(vis.pagesCompared == iw.pageCount && iw.pageCount == inat.pageCount && iw.pageCount > 0, "Missing page")
+            precondition(iw.hasOneColumn == inat.hasOneColumn && iw.hasFitH == inat.hasFitH, "Viewer flags mismatch")
+            let sameBytes = FileManager.default.contentsEqual(atPath: webPath, andPath: natPath)
+            precondition(sameBytes, "Structure optimizer output differs from web for \(caseId)")
             let wDelta = abs((iw.widths.first ?? 0) - (inat.widths.first ?? 0))
 
             print("[\(caseId)] \(file) (\(codec))")
@@ -526,6 +538,7 @@ enum ParityMain {
             structReport[caseId] = [
                 "file": file, "codec": codec,
                 "webSize": webSize, "natSize": natSize, "webMs": webMs, "natMs": natMs,
+                "sameBytes": sameBytes,
                 "webPages": iw.pageCount, "natPages": inat.pageCount,
                 "webW0": iw.widths.first ?? 0, "natW0": inat.widths.first ?? 0, "wDelta": wDelta,
                 "webImgDim": iw.firstImageDim, "natImgDim": inat.firstImageDim,
@@ -560,33 +573,33 @@ enum ParityMain {
             ScanTestCase(id: "A1_big17_jbig2_lossless", file: "大页面1-17测速.pdf") { opt in
                 opt.mode = "mono"; opt.autoLevel = 1; opt.thrMode = "otsu"; opt.denoise = 0
                 opt.removeBorder = false; opt.autoRotate = false
-                opt.monoCodec = "jbig2_lossless"; opt.uniformWidth = true; opt.dpi = 200
+                opt.monoCodec = "jbig2_lossless"; opt.uniformWidth = true
                 return [:]
             },
             ScanTestCase(id: "A2_big17_p1_3_jbig2_lossy", file: "大页面1-17测速.pdf") { opt in
                 opt.mode = "mono"; opt.autoLevel = 1; opt.thrMode = "otsu"; opt.denoise = 0
-                opt.monoCodec = "jbig2_lossy"; opt.uniformWidth = true; opt.pageRange = "1-3"; opt.dpi = 200
+                opt.monoCodec = "jbig2_lossy"; opt.uniformWidth = true; opt.pageRange = "1-3"
                 return [:]
             },
             ScanTestCase(id: "A3_big17_p1_3_ccitt_g4", file: "大页面1-17测速.pdf") { opt in
                 opt.mode = "mono"; opt.autoLevel = 1; opt.thrMode = "otsu"; opt.denoise = 0
-                opt.monoCodec = "ccitt_g4"; opt.uniformWidth = true; opt.pageRange = "1-3"; opt.dpi = 200
+                opt.monoCodec = "ccitt_g4"; opt.uniformWidth = true; opt.pageRange = "1-3"
                 return [:]
             },
             ScanTestCase(id: "A4_blackborder", file: "黑边.pdf") { opt in
                 opt.mode = "mono"; opt.autoLevel = 1; opt.thrMode = "otsu"; opt.denoise = 0
                 opt.removeBorder = true; opt.autoRotate = false
-                opt.monoCodec = "jbig2_lossless"; opt.uniformWidth = true; opt.dpi = 200
+                opt.monoCodec = "jbig2_lossless"; opt.uniformWidth = true
                 return [:]
             },
             ScanTestCase(id: "A5_ccitt_ia_mode", file: "压缩测试-CCITT.pdf") { opt in
                 opt.mode = "mono"; opt.autoLevel = 0; opt.thrMode = "otsu"; opt.denoise = 0
-                opt.iaMaskMode = true; opt.monoCodec = "jbig2_lossless"; opt.uniformWidth = true; opt.dpi = 200
+                opt.iaMaskMode = true; opt.monoCodec = "jbig2_lossless"; opt.uniformWidth = true
                 return [:]
             },
             ScanTestCase(id: "A6_big17_p1_3_cover_keep", file: "大页面1-17测速.pdf") { opt in
                 opt.mode = "mono"; opt.autoLevel = 1; opt.thrMode = "otsu"; opt.denoise = 0
-                opt.monoCodec = "jbig2_lossless"; opt.jpegQuality = 0.60; opt.uniformWidth = true; opt.pageRange = "1-3"; opt.dpi = 200
+                opt.monoCodec = "jbig2_lossless"; opt.jpegQuality = 0.60; opt.uniformWidth = true; opt.pageRange = "1-3"
                 var cover = opt
                 cover.mode = "orig"
                 return [1: cover]
@@ -594,12 +607,11 @@ enum ParityMain {
             ScanTestCase(id: "A7_imgdetect_p1_5_mixed", file: "图像区域检测测试.pdf") { opt in
                 opt.mode = "mono"; opt.autoLevel = 1; opt.thrMode = "otsu"; opt.denoise = 0
                 opt.mixedLayout = true
-                opt.monoCodec = "jbig2_lossless"; opt.jpegQuality = 0.60; opt.uniformWidth = true; opt.pageRange = "1-5"; opt.dpi = 200
+                opt.monoCodec = "jbig2_lossless"; opt.jpegQuality = 0.60; opt.uniformWidth = true; opt.pageRange = "1-5"
                 return [:]
             },
         ]
 
-        let store = DocumentStore.shared
         for tc in scanCases {
             let wc = webScan[tc.id] as! [String: Any]
             let webPath = wc["path"] as! String
@@ -607,21 +619,10 @@ enum ParityMain {
             let webMs = wc["elapsedMs"] as! Int
 
             let srcURL = URL(fileURLWithPath: "\(testDir)/\(tc.file)")
-            let docMeta = try! store.open(url: srcURL)
+            // Exercise actual export defaults, including automatic detection on
+            // pages that were never previewed or pre-scanned in the UI.
             var opt = ScanExportOptions()
-            var overrides = tc.configure(&opt)
-
-            if tc.id == "A7_imgdetect_p1_5_mixed" {
-                for pNum in 1...min(5, docMeta.pageCount) {
-                    if let analysis = store.analyzePage(docId: docMeta.docId, page: pNum), !analysis.regions.isEmpty {
-                        var po = opt
-                        po.mixedLayout = true
-                        po.protectedRegions = analysis.regions.map { NormalizedRect(x: $0.x, y: $0.y, w: $0.w, h: $0.h) }
-                        overrides[pNum] = po
-                    }
-                }
-            }
-
+            let overrides = tc.configure(&opt)
             let bms = DocumentStore.extractBookmarks(from: PDFDocument(url: srcURL))
             let natPath = "\(natRoot)/\(tc.id).pdf"
             let t0 = CFAbsoluteTimeGetCurrent()
@@ -637,7 +638,9 @@ enum ParityMain {
 
             let iw = inspectPDF(path: webPath)
             let inat = inspectPDF(path: natPath)
-            let vis = comparePDFVisual(webPath: webPath, natPath: natPath, maxPages: 5)
+            let vis = comparePDFVisual(webPath: webPath, natPath: natPath)
+            precondition(vis.pagesCompared == iw.pageCount && iw.pageCount == inat.pageCount && iw.pageCount > 0, "Missing page")
+            precondition(iw.hasOneColumn == inat.hasOneColumn && iw.hasFitH == inat.hasFitH, "Viewer flags mismatch")
             let wDelta = abs((iw.widths.first ?? 0) - (inat.widths.first ?? 0))
 
             print("[\(tc.id)] \(tc.file)")
@@ -662,12 +665,11 @@ enum ParityMain {
                 "darkPctWeb": vis.webDarkPct, "darkPctNat": vis.natDarkPct, "darkPctDelta": vis.darkPctDelta,
                 "ncc": vis.avgNCC, "psnr": vis.avgPSNR, "binAgree": vis.avgBinAgree, "tolF1": vis.avgTolF1
             ]
-            store.close(docId: docMeta.docId)
         }
         report["scan"] = scanReport
 
         let jsonOut = try! JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
-        try! jsonOut.write(to: URL(fileURLWithPath: "/tmp/lc_parity_work/parity_results.json"))
-        print("\nParity comparison complete! JSON saved to /tmp/lc_parity_work/parity_results.json")
+        try! jsonOut.write(to: URL(fileURLWithPath: "\(ProcessInfo.processInfo.environment["LEAFCLEAR_PARITY_ROOT"] ?? "/tmp/lc_parity_work")/parity_results.json"))
+        print("\nParity comparison complete! JSON saved to \(ProcessInfo.processInfo.environment["LEAFCLEAR_PARITY_ROOT"] ?? "/tmp/lc_parity_work")/parity_results.json")
     }
 }

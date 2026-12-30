@@ -10,9 +10,9 @@ import Foundation
 final class NativeGUITestRunner: NSObject, NSApplicationDelegate {
     private var window: NSWindow!
     private var vm: AppViewModel!
-    private let outDir = URL(fileURLWithPath: "\(URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().path)/Tests/snapshots", isDirectory: true)
+    private let outDir = URL(fileURLWithPath: "\(ProcessInfo.processInfo.environment["LEAFCLEAR_TEST_ROOT"] ?? "/tmp/LeafClearPDF-tests")/snapshots", isDirectory: true)
     private let testDir = "\(URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().path)/测试用例"
-    private let tmpDir = URL(fileURLWithPath: "/tmp/LeafClearPDF-tests/gui_tmp", isDirectory: true)
+    private let tmpDir = URL(fileURLWithPath: "\(ProcessInfo.processInfo.environment["LEAFCLEAR_TEST_ROOT"] ?? "/tmp/LeafClearPDF-tests")/gui_tmp", isDirectory: true)
     private var didStart = false
 
     private func assertTrue(_ cond: Bool, _ msg: String) {
@@ -36,6 +36,14 @@ final class NativeGUITestRunner: NSObject, NSApplicationDelegate {
         LeafLayoutProbe.enabled = true
         LeafLayoutProbe.reset()
 
+        if ProcessInfo.processInfo.arguments.contains("--sessions") {
+            Task { @MainActor in
+                await self.verifySessionSafety()
+                self.assertOffscreen()
+                exit(0)
+            }
+            return
+        }
         vm = AppViewModel()
         let rootView = RootContentNSView(vm: vm)
         final class UnconstrainedTestWindow: NSWindow {
@@ -52,7 +60,7 @@ final class NativeGUITestRunner: NSObject, NSApplicationDelegate {
         window.setContentSize(NSSize(width: 1400, height: 880))
         rootView.frame = NSRect(x: 0, y: 0, width: 1400, height: 880)
         window.appearance = NSAppearance(named: .aqua)
-        window.orderFront(nil)
+        window.isReleasedWhenClosed = false
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
             self.runSuite()
@@ -66,8 +74,15 @@ final class NativeGUITestRunner: NSObject, NSApplicationDelegate {
         window.contentView?.layoutSubtreeIfNeeded()
     }
 
-    private func captureSnapshot(_ filename: String) {
-        guard let view = window.contentView else { return }
+    private func assertOffscreen() {
+        assertTrue(NSApp.activationPolicy() != .regular && !NSApp.isActive &&
+                   !NSApp.windows.contains(where: { $0.isVisible }),
+                   "GUI tests must stay hidden and inactive")
+    }
+
+    private func captureSnapshot(_ filename: String, in target: NSWindow? = nil) {
+        assertOffscreen()
+        guard let view = (target ?? window)?.contentView else { fatalError("Missing snapshot view") }
         view.layoutSubtreeIfNeeded()
         view.displayIfNeeded()
         let bounds = view.bounds
@@ -83,7 +98,7 @@ final class NativeGUITestRunner: NSObject, NSApplicationDelegate {
         let dest = outDir.appendingPathComponent(filename)
         do {
             try png.write(to: dest)
-            print("  [Snapshot] Saved Tests/snapshots/\(filename) (\(png.count / 1024) KB)")
+            print("  [Snapshot] Saved snapshots/\(filename) (\(png.count / 1024) KB)")
         } catch {
             fputs("SNAPSHOT WRITE FAIL: \(error.localizedDescription)\n", stderr)
             exit(1)
@@ -195,7 +210,7 @@ final class NativeGUITestRunner: NSObject, NSApplicationDelegate {
         vm.openPDF(url: speedURL)
         assertTrue(vm.sessions.count == 2 && vm.docInfo?.name == speedURL.lastPathComponent, "Duplicate open created extra tab")
         assertTrue(vm.currentPage == 2 && vm.activeOptions.brightness == 22, "Tab state not preserved on switch-back")
-        assertTrue(vm.applyRangeText.isEmpty && !vm.compareOriginal && vm.drawMode == .none, "Transient state not reset on switch-back")
+        assertTrue(vm.applyRangeText == "1-5" && vm.zoomScale == 2 && !vm.compareOriginal && vm.drawMode == .none, "Tab range, zoom or edit state not restored")
 
         // Switch back to regionURL
         vm.switchToSession(vm.sessions[1].id)
@@ -721,12 +736,15 @@ final class NativeGUITestRunner: NSObject, NSApplicationDelegate {
                                 self.assertTrue(subtreeCount == 3, "Expected 3-node subtree under bookmarks[0], got \(subtreeCount)")
                                 self.vm.selectedBookmarkIDs = [self.vm.bookmarks[0].id]
                                 self.vm.copySelectedBookmarks()
+                                let oldID = self.vm.bookmarks[0].id
                                 self.vm.pasteBookmarks()
-                                self.assertTrue(self.vm.bookmarks.count == 41 + subtreeCount, "Subtree bookmark copy/paste did not preserve children")
-                                // Select ONLY the pasted parent node (index 3) and cut -> entire 3-node subtree must be removed
-                                self.vm.selectedBookmarkIDs = [self.vm.bookmarks[3].id]
+                                self.assertTrue(self.vm.bookmarks.count == 41 && self.vm.bookmarks[0].id != oldID, "Paste should replace selected subtree")
+                                self.vm.selectedBookmarkIDs = []
+                                self.vm.pasteBookmarks()
+                                self.assertTrue(self.vm.bookmarks.count == 41 + subtreeCount, "Paste without selection should append")
+                                self.vm.selectedBookmarkIDs = [self.vm.bookmarks[41].id]
                                 self.vm.cutSelectedBookmarks()
-                                self.assertTrue(self.vm.bookmarks.count == 41, "Subtree bookmark cut did not remove pasted subtree")
+                                self.assertTrue(self.vm.bookmarks.count == 41, "Subtree cut did not remove pasted subtree")
                                 self.vm.selectedBookmarkIDs = [self.vm.bookmarks[1].id, self.vm.bookmarks[2].id]
                                 self.vm.adjustBookmarkLevel(delta: -1)
 
@@ -738,6 +756,7 @@ final class NativeGUITestRunner: NSObject, NSApplicationDelegate {
                                 self.vm.adjustBookmarkLevel(delta: -1)
                                 self.assertTrue(self.vm.bookmarks[1].level == origLevel, "Bookmark outdent failed")
                                 self.vm.copySelectedBookmarks()
+                                self.vm.selectedBookmarkIDs = []
                                 let leafSub = BookmarkEngine.subtreeRange(in: self.vm.bookmarks, startingAt: 1).count
                                 self.vm.pasteBookmarks()
                                 self.assertTrue(self.vm.bookmarks.count == 41 + leafSub, "Bookmark paste failed")
@@ -846,9 +865,11 @@ final class NativeGUITestRunner: NSObject, NSApplicationDelegate {
                                         savedPercent: 97.6,
                                         elapsedMs: 290.0
                                     )
-                                    self.vm.copyOptLogs()
-                                    let copied = NSPasteboard.general.string(forType: .string) ?? ""
-                                    self.assertTrue(self.vm.toastKind == .info && (copied.isEmpty || (copied.contains("优化完成") && copied.contains("JBIG2 无损"))), "copyOptLogs failed")
+                                    let board = NSPasteboard.withUniqueName()
+                                    self.vm.copyOptLogs(to: board)
+                                    let copied = board.string(forType: .string) ?? ""
+                                    board.releaseGlobally()
+                                    self.assertTrue(self.vm.toastKind == .info && copied.contains("优化完成") && copied.contains("JBIG2 无损"), "copyOptLogs failed")
 
                                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                                         self.window.appearance = NSAppearance(named: .darkAqua)
@@ -856,7 +877,7 @@ final class NativeGUITestRunner: NSObject, NSApplicationDelegate {
 
                                         self.vm.switchToSession(self.vm.sessions[1].id)
                                         self.vm.activeMode = .extract
-                                        let extOut = URL(fileURLWithPath: "/tmp/LeafClearPDF-tests/gui_ext", isDirectory: true)
+                                        let extOut = URL(fileURLWithPath: "\(ProcessInfo.processInfo.environment["LEAFCLEAR_TEST_ROOT"] ?? "/tmp/LeafClearPDF-tests")/gui_ext", isDirectory: true)
                                         try? FileManager.default.removeItem(at: extOut)
                                         if let res = try? ImageExtractor.extract(from: regionURL, to: extOut, minSize: 100) {
                                             self.vm.extResult = res
@@ -899,9 +920,7 @@ final class NativeGUITestRunner: NSObject, NSApplicationDelegate {
                                                                 "Close-all left dangling transient UI state")
                                                 print("  [TC-CLOSE-ALL] Clean close-all teardown verified.")
                                                 self.runModelManagerTests()
-                                                self.runRegressionTests19to22()
-                                                print("ALL 22 COMPREHENSIVE 100% PURE APPKIT GUI, GEOMETRY & INTERACTION TESTS PASSED.")
-                                                exit(0)
+                                                self.runRegressionTests19to27()
                                             }
                                         }
                                     }
@@ -1040,11 +1059,11 @@ final class NativeGUITestRunner: NSObject, NSApplicationDelegate {
             backing: .buffered,
             defer: false
         )
-        mockMain.orderFront(nil)
-        mockMain.makeMain()
+        mockMain.isReleasedWhenClosed = false
+        let initialFrame = mockMain.frame
 
         let ctrl = ModelManagerWindowController.shared
-        ctrl.show(relativeTo: mockMain)
+        ctrl.centerRelativeToMainWindow(parent: mockMain)
         _ = pumpUntil({ false }, timeout: 0.25)
         guard let mw = ctrl.window else {
             assertTrue(false, "ModelManager window nil")
@@ -1077,26 +1096,124 @@ final class NativeGUITestRunner: NSObject, NSApplicationDelegate {
         }
         assertTrue(ctrl.panel(dummyPanel, shouldEnable: dummyTxt) == false, "NSOpenPanel enabled .txt")
 
-        if let content = mw.contentView {
-            content.layoutSubtreeIfNeeded()
-            content.displayIfNeeded()
-            if let rep = content.bitmapImageRepForCachingDisplay(in: content.bounds) {
-                content.cacheDisplay(in: content.bounds, to: rep)
-                if let png = rep.representation(using: .png, properties: [:]) {
-                    try? png.write(to: outDir.appendingPathComponent("native_model_manager_light.png"))
-                    print("  [Snapshot] Saved Tests/snapshots/native_model_manager_light.png (\(png.count / 1024) KB)")
-                }
-            }
-        }
-
-        mw.performClose(nil)
-        _ = pumpUntil({ !mw.isVisible }, timeout: 1.0)
-        assertTrue(!mw.isVisible && mockMain.isVisible, "Closing ModelManager affected main window")
+        captureSnapshot("native_model_manager_light.png", in: mw)
+        assertOffscreen()
+        mw.close()
+        assertTrue(!mw.isVisible && !mockMain.isVisible && mockMain.frame == initialFrame,
+                   "Closing ModelManager affected hidden main window")
         mockMain.close()
         print("  [TC-MODEL-01d] Window centering (origin=\(Int(centeredPt.x)),\(Int(centeredPt.y)), width=\(Int(mw.frame.width))), NSOpenPanel filter & close isolation verified.")
     }
 
-    private func runRegressionTests19to22() {
+    private func verifySessionSafety() async {
+        // Yield to the main queue so queued preview completions can run in order.
+        func drain(_ model: AppViewModel) async {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                model.renderQueue.async {
+                    DispatchQueue.main.async { continuation.resume() }
+                }
+            }
+        }
+        let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures")
+        let model = AppViewModel()
+        model.openPDF(url: fixtures.appendingPathComponent("features.pdf"))
+        let first = model.activeSessionID!
+        model.bookmarkOffset = 12
+        var confirmations = 0
+        let confirm = model.documentBoundAction { _ in confirmations += 1 }
+        confirm(fixtures)
+        assertTrue(confirmations == 1, "28: current panel ignored")
+        model.openPDF(url: fixtures.appendingPathComponent("custom.pdf"))
+        let second = model.activeSessionID!
+        confirm(fixtures)
+        assertTrue(confirmations == 1, "28: panel confirmation leaked into another document")
+        assertTrue(model.bookmarkOffset == 0, "28: offset leaked to another document")
+        model.bookmarkOffset = -3
+        for _ in 0..<25 {
+            model.switchToSession(first)
+            assertTrue(model.bookmarkOffset == 12, "28: lost document offset")
+            model.goToPage(2)
+            model.switchToSession(second)
+            assertTrue(model.bookmarkOffset == -3, "28: lost second offset")
+        }
+        model.switchToSession(first)
+        await drain(model)
+        assertTrue(!model.isRenderingPreview &&
+                   model.previewImage?.width == 1250, "28: wrong preview after rapid switching")
+        print("  [TC-REGRESS-28] 50 rapid switches and session offsets verified.")
+
+        model.selectedBookmarkIDs = [model.bookmarks[0].id]
+        model.bookmarkOffset = 12
+        model.applyBookmarkOffset()
+        assertTrue(model.bookmarks[0].page == 13 && model.bookmarks[1].page == 1, "29: out-of-range draft lost")
+        model.bookmarkOffset = Int.max
+        model.applyBookmarkOffset()
+        assertTrue(model.bookmarks[0].page == Int.max, "29: overflow")
+        model.bookmarkOffset = Int.min
+        model.applyBookmarkOffset()
+        assertTrue(model.bookmarks[0].page == 1, "29: underflow")
+        print("  [TC-REGRESS-29] Selection, offset bounds and integer extremes verified.")
+
+        // Retire the backing store to simulate an unreadable source during refresh.
+        DocumentStore.shared.close(docId: first)
+        model.refreshPreview()
+        await drain(model)
+        assertTrue(!model.isRenderingPreview &&
+                   model.previewImage == nil && model.toastKind == .error, "30: stale image after render failure")
+        model.closeSession(first)
+        await drain(model)
+        assertTrue(!model.isRenderingPreview && model.previewImage != nil, "30: next preview")
+        print("  [TC-REGRESS-30] Failed render clears the old image.")
+
+        model.refreshPreview()
+        // Finish rendering on the worker, close before the main queue consumes it.
+        model.renderQueue.sync {}
+        model.closeSession(second)
+        confirm(fixtures)
+        assertTrue(confirmations == 1, "31: panel callback accepted after close")
+        await drain(model)
+        assertTrue(model.docInfo == nil && model.previewImage == nil && !model.isRenderingPreview, "31: stale callback after close")
+        print("  [TC-REGRESS-31] Closed session rejected completed background work.")
+
+        model.openPDF(url: fixtures.appendingPathComponent("encrypted.pdf"), password: "wrong")
+        assertTrue(model.docInfo == nil && model.toastKind == .error, "32: invalid password")
+        model.openPDF(url: fixtures.appendingPathComponent("encrypted.pdf"), password: "test-preview")
+        await drain(model)
+        assertTrue(!model.isRenderingPreview && model.previewImage != nil, "32: protected preview")
+        model.runStructureOptimizeDialog()
+        assertTrue(!model.optRunning && model.toastMessage == AppViewModel.encryptedWarning, "32: encrypted rewrite")
+        model.closeSession(model.activeSessionID!)
+        model.openPDF(url: fixtures.appendingPathComponent("signed.pdf"))
+        model.runStructureOptimizeDialog()
+        assertTrue(!model.optRunning && model.toastMessage == AppViewModel.signedWarning, "32: signed rewrite")
+        model.closeSession(model.activeSessionID!)
+        print("  [TC-REGRESS-32] Protected documents, incorrect password and edit warnings verified.")
+
+        model.openPDF(url: fixtures.appendingPathComponent("features.pdf"))
+        let owner = model.activeSessionID!
+        model.selectedBookmarkIDs = [model.bookmarks[1].id]
+        model.copySelectedBookmarks()
+        model.selectedBookmarkIDs = []
+        model.pasteBookmarks()
+        assertTrue(model.bookmarks.last?.sourceOutlineID == model.bookmarks[1].id, "33: copied action detached")
+        model.runStructureOptimizeDialog()
+        model.runImageExtractDialog()
+        assertTrue(model.extRunning && model.optRunning, "33: workers not started")
+        model.openPDF(url: fixtures.appendingPathComponent("custom.pdf"))
+        model.closeSession(owner)
+        for _ in 0..<500 where model.extRunning || model.optRunning {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        assertTrue(model.extResult == nil && model.optResult == nil && !model.extRunning && !model.optRunning,
+                   "33: closed session leaked work")
+        model.selectedBookmarkIDs = []
+        model.pasteBookmarks()
+        assertTrue(model.bookmarks.last?.sourceOutlineID == nil, "33: action attached to unrelated file")
+        model.closeSession(model.activeSessionID!)
+        print("  [TC-REGRESS-33] Concurrent close and source-bound outline actions verified.")
+    }
+
+    private func runRegressionTests19to27() {
         let speedPDF = URL(fileURLWithPath: "\(testDir)/大页面1-17测速.pdf")
         let rotPDF = URL(fileURLWithPath: "\(testDir)/旋转测试.pdf")
         let bmPDF = URL(fileURLWithPath: "\(testDir)/书签.pdf")
@@ -1123,7 +1240,7 @@ final class NativeGUITestRunner: NSObject, NSApplicationDelegate {
             vm.openPDF(url: rotPDF)
             _ = pumpUntil({ self.vm.docInfo != nil }, timeout: 5.0)
             vm.goToPage(1)
-            vm.updateActiveOptions { $0.mode = "mono"; $0.autoRotate = false; $0.manualAngle = 0 }
+            vm.updateActiveOptions { $0.mode = "mono"; $0.autoRotate = false; $0.manualAngle = 0; $0.mixedLayout = true }
             let revBefore = vm.optionsRevision
             vm.analyzeCurrentPage()
             _ = pumpUntil({ self.vm.optionsRevision > revBefore }, timeout: 4.0)
@@ -1165,6 +1282,89 @@ final class NativeGUITestRunner: NSObject, NSApplicationDelegate {
             print("  [TC-REGRESS-22] showFilterBar per-tab session isolation verified.")
         }
 
+        let editor = AppViewModel()
+        editor.importBookmarksText("Parent\t1\n\tChild\t2\nNext\t3", replace: true)
+        let original = editor.bookmarks
+        editor.importBookmarksText("Append\t4", replace: false)
+        assertTrue(Set(editor.bookmarks.map(\.id)).count == 4, "23: Duplicate text import IDs")
+        editor.deleteSelectedBookmarks()
+        assertTrue(editor.bookmarks == original, "23: Deleting appended bookmark deleted older entries")
+        editor.selectedBookmarkIDs = [original[0].id]
+        editor.addBookmarkAtCurrentPage()
+        assertTrue(editor.bookmarks[1] == original[1] && editor.bookmarks[2].level == 0 &&
+                   editor.bookmarks[3] == original[2], "23: Adding a sibling split a subtree")
+        editor.undo()
+        editor.selectedBookmarkIDs = [original[1].id]
+        editor.addBookmarkAtCurrentPage()
+        assertTrue(editor.bookmarks[2].level == 1, "23: New sibling lost its level")
+        print("  [TC-REGRESS-23] Text append, delete and sibling insertion verified.")
+
+        let scan = AppViewModel()
+        scan.openPDF(url: URL(fileURLWithPath: "\(testDir)/图像区域检测测试.pdf"))
+        scan.updateExportSetting { $0.pageRange = "1" }
+        scan.handleThumbClick(page: 2, shift: false, command: false)
+        scan.handleThumbClick(page: 4, shift: true, command: false)
+        scan.activeOptions.brightness = 17
+        scan.commitSlider(\.brightness)
+        assertTrue(scan.activeOptions.pageRange == "2-4" && scan.applyRangeText == "2-4" &&
+            (2...4).allSatisfy { scan.effectiveOptions(for: $0).brightness == 17 }, "24: Range or slider mismatch")
+        scan.moveSelectedPagesToEnd()
+        assertTrue(scan.sourceRange("9-11") == "2,3,4" && scan.sourceOverrides()[3]?.brightness == 17, "24: Wrong scan order")
+        scan.undo()
+        assertTrue(scan.sourcePage(2) == 2, "24: Undo did not restore order")
+        scan.redo()
+        print("  [TC-REGRESS-24] Multi-edit, ranges, page order, undo and redo verified.")
+        let rect = NormalizedRect(x: 0.1, y: 0.1, w: 0.4, h: 0.4)
+        scan.handleThumbClick(page: 2, shift: false, command: false)
+        scan.drawMode = .crop
+        scan.stageCrop(rect)
+        scan.drawMode = .none
+        assertTrue(scan.activeOptions.crop == nil, "25: Cancelled crop committed")
+        scan.drawMode = .crop
+        scan.stageCrop(rect)
+        scan.finishDrawing()
+        assertTrue(scan.activeOptions.crop == rect, "25: Crop not committed")
+        scan.addProtectedRegion(rect)
+        scan.applyRangeText = "3"
+        scan.batchApply(scope: .pageAdjust)
+        assertTrue(scan.effectiveOptions(for: 3).protectedRegions == [rect], "25: Manual region lost")
+        print("  [TC-REGRESS-25] Crop cancel, commit and manual region copy verified.")
+        do {
+            let url = tmpDir.appendingPathComponent("web-config.json")
+            scan.updateActiveOptions { $0.sharpen = 2; $0.detailEnhance = 5 }
+            scan.updateExportSetting { $0.jpegQuality = 0.85 }
+            var web = try JSONSerialization.jsonObject(with: scan.configData()) as! [String:Any]
+            for key in ["pageOrder","pageOverrides","defaultOptions"] { web.removeValue(forKey:key) }
+            try JSONSerialization.data(withJSONObject:web).write(to:url)
+            let order = scan.pageOrder
+            scan.importConfigFromURL(url)
+            assertTrue(scan.activeOptions.sharpen == 2 && scan.activeOptions.detailEnhance == 5 &&
+                       scan.activeOptions.jpegQuality == 0.85 && scan.pageOrder == order, "26: Web config did not round-trip")
+            let first = try AppViewModel.newImageDirectory(tmpDir.appendingPathComponent("images"))
+            let second = try AppViewModel.newImageDirectory(first)
+            assertTrue(second != first, "26: Duplicate directory reused")
+        } catch { assertTrue(false, "26: \(error)") }
+        print("  [TC-REGRESS-26] Browser config round-trip and output collisions verified.")
+        scan.updateActiveOptions { $0.mixedMode = "auto"; $0.mixedLayout = true; $0.protectedRegions = [] }
+        scan.analyzeCurrentPage()
+        scan.updateActiveOptions { $0.mixedMode = "manual"; $0.protectedRegions = [rect] }
+        // Return to the main queue so previously enqueued callbacks can drain.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 45) {
+            self.assertTrue(false, "27: Timed out waiting for the analysis queue")
+        }
+        scan.renderQueue.async {
+            DispatchQueue.main.async {
+                self.assertTrue(scan.activeOptions.protectedRegions == [rect], "27: Late detection overwrote manual edit")
+                print("  [TC-REGRESS-27] Stale detection ignored.")
+                Task { @MainActor in
+                    await self.verifySessionSafety()
+                    self.assertOffscreen()
+                    print("Verified hidden windows and inactive test process.")
+                    print("ALL 33 APPKIT GUI, GEOMETRY & INTERACTION TESTS PASSED.")
+                    exit(0)
+                }
+            }
+        }
         while let sid = vm.activeSessionID {
             vm.closeSession(sid)
         }
@@ -1177,7 +1377,18 @@ struct NativeGUITestMain {
     static func main() {
         setbuf(stdout, nil)
         let app = NSApplication.shared
-        app.setActivationPolicy(.accessory)
+        // AppKit can reject .prohibited once the application is initialized.
+        // Neither policy orders a window, and all scenarios stay offscreen.
+        if app.activationPolicy() != .prohibited && !app.setActivationPolicy(.prohibited) {
+            app.setActivationPolicy(.accessory)
+        }
+        print("Offscreen runner policy: \(app.activationPolicy().rawValue)")
+        for event in [NSApplication.didBecomeActiveNotification, NSWindow.didBecomeKeyNotification,
+                      NSWindow.didBecomeMainNotification] {
+            _ = NotificationCenter.default.addObserver(forName: event, object: nil, queue: .main) { note in
+                fatalError("Unexpected activation during offscreen tests: \(note.name)")
+            }
+        }
         MainActor.assumeIsolated {
             let runner = NativeGUITestRunner()
             retainedRunner = runner
