@@ -9,6 +9,8 @@ struct BookmarkItem: Codable, Identifiable, Equatable, Hashable {
     var title: String
     var page: Int
     var level: Int
+    // A clone has its own selection ID but may refer to the same PDF outline.
+    var sourceOutlineID: String? = nil
 }
 
 struct DocumentInfo: Codable {
@@ -23,9 +25,64 @@ struct DocumentInfo: Codable {
 final class DocumentStore {
     static let shared = DocumentStore()
 
+    enum OpenError: LocalizedError {
+        case passwordRequired, wrongPassword, empty, encrypted, signed
+        var errorDescription: String? {
+            switch self {
+            case .passwordRequired: return "需要 PDF 打开密码"
+            case .wrongPassword: return "PDF 密码不正确"
+            case .empty: return "没有可读取的 PDF 页面"
+            case .encrypted: return "加密文档仅供预览，请使用已获授权的未加密副本导出"
+            case .signed: return "重新写入将使数字签名失效，请使用未签名副本"
+            }
+        }
+    }
+
+    // Detect populated signature fields, including inherited/nested fields and
+    // certification signatures. Presence alone is not a trust verdict.
+    static func containsSignature(_ pdf: CGPDFDocument) -> Bool {
+        guard let cat = pdf.catalog else { return false }
+        var perms: CGPDFDictionaryRef?, cert: CGPDFDictionaryRef?
+        if CGPDFDictionaryGetDictionary(cat, "Perms", &perms), let perms,
+           CGPDFDictionaryGetDictionary(perms, "DocMDP", &cert) { return true }
+        var form: CGPDFDictionaryRef?, fields: CGPDFArrayRef?
+        guard CGPDFDictionaryGetDictionary(cat, "AcroForm", &form), let form,
+              CGPDFDictionaryGetArray(form, "Fields", &fields), let fields else { return false }
+        var visited = Set<CGPDFDictionaryRef>()
+        var pending = [fields]
+        while let group = pending.popLast() {
+            for i in 0..<CGPDFArrayGetCount(group) {
+                var field: CGPDFDictionaryRef?, value: CGPDFDictionaryRef?, kids: CGPDFArrayRef?
+                guard CGPDFArrayGetDictionary(group, i, &field), let field,
+                      visited.insert(field).inserted else { continue }
+                if CGPDFDictionaryGetDictionary(field, "V", &value), let value {
+                    var bytes: CGPDFArrayRef?, type: UnsafePointer<CChar>?
+                    if CGPDFDictionaryGetArray(value, "ByteRange", &bytes) ||
+                        (CGPDFDictionaryGetName(value, "Type", &type) && type.map { String(cString: $0) } == "Sig") { return true }
+                }
+                if CGPDFDictionaryGetArray(field, "Kids", &kids), let kids { pending.append(kids) }
+            }
+        }
+        return false
+    }
+
+    static func checkExport(_ pdf: CGPDFDocument, rewriting: Bool = true) throws {
+        if pdf.isEncrypted { throw OpenError.encrypted }
+        if rewriting && containsSignature(pdf) { throw OpenError.signed }
+    }
+
     final class Entry {
         let id: String
         let url: URL
+        let hasSignature: Bool
+        private let password: String?
+        func workerDocument() -> CGPDFDocument? {
+            guard let doc = CGPDFDocument(url as CFURL) else { return nil }
+            if !doc.isUnlocked {
+                guard let password, password.withCString({ doc.unlockWithPassword($0) }) else { return nil }
+            }
+            return doc
+        }
         let cgDoc: CGPDFDocument
         let pdfDoc: PDFDocument?
         let pageCount: Int
@@ -33,7 +90,9 @@ final class DocumentStore {
         let creationDate: Date?
         var bookmarks: [BookmarkItem]
 
-        init(id: String, url: URL, cgDoc: CGPDFDocument, pdfDoc: PDFDocument?, fileSize: Int64, creationDate: Date?, bookmarks: [BookmarkItem]) {
+        init(id: String, url: URL, cgDoc: CGPDFDocument, pdfDoc: PDFDocument?, fileSize: Int64, creationDate: Date?, bookmarks: [BookmarkItem], password: String?) {
+            self.hasSignature = DocumentStore.containsSignature(cgDoc)
+            self.password = cgDoc.isEncrypted ? password : nil
             self.id = id
             self.url = url
             self.cgDoc = cgDoc
@@ -55,14 +114,24 @@ final class DocumentStore {
         imageCache.totalCostLimit = 96 * 1024 * 1024
     }
 
-    func open(url: URL) throws -> DocumentInfo {
+    func open(url: URL, password: String? = nil) throws -> DocumentInfo {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
 
         guard let cgDoc = CGPDFDocument(url as CFURL) else {
             throw NSError(domain: "LeafClearPDF", code: 1, userInfo: [NSLocalizedDescriptionKey: "无法打开 PDF 文件：\(url.lastPathComponent)"])
         }
+        if !cgDoc.isUnlocked {
+            guard let password else { throw OpenError.passwordRequired }
+            guard !password.utf8.contains(0), password.withCString({ cgDoc.unlockWithPassword($0) }) else {
+                throw OpenError.wrongPassword
+            }
+        }
+        guard cgDoc.numberOfPages > 0 else { throw OpenError.empty }
         let pdfDoc = PDFDocument(url: url)
+        if let pdfDoc, pdfDoc.isLocked {
+            guard let password, pdfDoc.unlock(withPassword: password) else { throw OpenError.wrongPassword }
+        }
         let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
         let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
         let creationDate = attrs?[.creationDate] as? Date
@@ -76,7 +145,7 @@ final class DocumentStore {
             pdfDoc: pdfDoc,
             fileSize: fileSize,
             creationDate: creationDate,
-            bookmarks: bookmarks
+            bookmarks: bookmarks, password: password
         )
         lock.lock()
         entries[id] = entry
@@ -122,9 +191,9 @@ final class DocumentStore {
 
     private func cacheImage(_ img: CGImage, forKey sig: String, docId: String) {
         let cost = img.bytesPerRow * img.height
-        imageCache.setObject(img, forKey: sig as NSString, cost: cost)
         lock.lock()
         if entries[docId] != nil {
+            imageCache.setObject(img, forKey: sig as NSString, cost: cost)
             cacheKeysByDoc[docId, default: []].insert(sig)
         }
         lock.unlock()
@@ -148,7 +217,7 @@ final class DocumentStore {
                     r.quadPoints.map { String(format: "%.3f,%.3f", $0.x, $0.y) }.joined(separator: ",")
                 }.joined(separator: ";")
                 : ""
-            sig = "\(docId):\(page):\(Int(dpi.rounded())):\(options.mode):al\(options.autoLevel):\(options.autoRotate ? 1 : 0):\(String(format: "%.2f", options.manualAngle)):\(options.removeBorder ? 1 : 0):\(options.thrMode):\(options.fixedThr):\(options.adaptWin):\(options.adaptOff):\(Int(options.brightness)):\(Int(options.contrast)):\(String(format: "%.2f", options.smoothRadius)):\(String(format: "%.2f", options.sharpen)):\(String(format: "%.1f", options.sharpRadius)):de\(String(format: "%.1f", options.detailEnhance)):bl\(String(format: "%.2f", options.blur)):dn\(options.denoise):\(options.invert ? 1 : 0):\(String(format: "%.1f", options.upscale)):cup\(String(format: "%.1f", options.colorUpscale)):\(options.iaMaskMode ? 1 : 0):mx\(options.mixedLayout ? 1 : 0):hw\(options.hardwareAccel):\(regSig)"
+            sig = "\(docId):\(page):\(Int(dpi.rounded())):\(options.mode):al\(options.autoLevel):\(options.autoRotate ? 1 : 0):\(String(format: "%.2f", options.manualAngle)):\(options.removeBorder ? 1 : 0):\(options.thrMode):\(options.fixedThr):\(options.adaptWin):\(options.adaptOff):\(Int(options.brightness)):\(Int(options.contrast)):\(String(format: "%.2f", options.smoothRadius)):\(String(format: "%.2f", options.sharpen)):\(String(format: "%.1f", options.sharpRadius)):de\(String(format: "%.1f", options.detailEnhance)):bl\(String(format: "%.2f", options.blur)):dn\(options.denoise):\(options.invert ? 1 : 0):\(String(format: "%.1f", options.upscale)):cup\(String(format: "%.1f", options.colorUpscale)):\(options.iaMaskMode ? 1 : 0):mx\(options.mixedLayout ? 1 : 0):\(options.mixedMode):\(options.aiLayoutDetect):hw\(options.hardwareAccel):\(regSig)"
         }
         if let cached = imageCache.object(forKey: sig as NSString) {
             return cached
@@ -156,7 +225,7 @@ final class DocumentStore {
 
         return autoreleasepool { () -> CGImage? in
             guard let entry = entry(for: docId), page >= 1, page <= entry.pageCount,
-                  let localDoc = CGPDFDocument(entry.url as CFURL),
+                  let localDoc = entry.workerDocument(),
                   let cgPage = localDoc.page(at: page) else { return nil }
 
             // Fast path 1: Native 1-bit JBIG2 / CCITT / ImageMask lossless pixel extraction
@@ -225,8 +294,9 @@ final class DocumentStore {
             }
 
             let n = w * h
-            let activeRegions = (!compareOriginal && options.mode == "mono" && options.mixedLayout) ? options.protectedRegions : []
-            let needsRGBA = compareOriginal || options.mode == "orig" || !activeRegions.isEmpty
+            let detectInline = !compareOriginal && options.needsRasterDetection
+            guard var activeRegions = (compareOriginal || detectInline) ? [] : (try? regions(for: options, in: localDoc, page: page)) else { return nil }
+            let needsRGBA = detectInline || !crisp1Bit || compareOriginal || options.mode == "orig" || !activeRegions.isEmpty
 
             var rgba: [UInt32] = []
             var gray: [UInt8] = []
@@ -274,7 +344,7 @@ final class DocumentStore {
                     effectiveUpscale: effectiveU,
                     appliedAngle: &appliedAngle
                 )
-                if options.mode == "mono" && !activeRegions.isEmpty {
+                if options.mode == "mono" && (detectInline || !activeRegions.isEmpty) {
                     let colorBuf = ScanPipeline.prepareMixedColorBuffer(
                         rgba: rgba,
                         gray: gray,
@@ -282,7 +352,10 @@ final class DocumentStore {
                         h: h,
                         appliedAngle: appliedAngle,
                         options: options,
-                        effectiveUpscale: effectiveU
+                        effectiveUpscale: effectiveU,
+                        detecting: detectInline ? { pixels in
+                            activeRegions = RegionDetector.detectNormalized(rgba: pixels, width: w, height: h, scaleFactor: Double(effectiveU))
+                        } : nil
                     )
                     var compRGBA = [UInt32](repeating: 0xFFFFFFFF, count: n)
                     for i in 0..<n {
@@ -320,7 +393,7 @@ final class DocumentStore {
     /// Fast skew-angle estimation for the current page without running full illustration region detection.
     func estimateSkewAngle(docId: String, page: Int) -> Float? {
         guard let entry = entry(for: docId),
-              let localDoc = CGPDFDocument(entry.url as CFURL),
+              let localDoc = entry.workerDocument(),
               let cgPage = localDoc.page(at: page) else { return nil }
         let (visW, visH) = ScanPipeline.visiblePageSize(cgPage: cgPage)
         let baseScale = ScanPipeline.nativeScaleForPage(cgPage: cgPage)
@@ -334,11 +407,21 @@ final class DocumentStore {
         return gray.withUnsafeBufferPointer { lc_estimate_skew($0.baseAddress, Int32(w), Int32(h)) }
     }
 
+    // Automatic layout is a per-page operation. A page may never have been previewed.
+    func regions(for options: ScanExportOptions, in doc: CGPDFDocument, page: Int) throws -> [NormalizedRect] {
+        guard options.mode == "mono", options.mixedLayout else { return [] }
+        if options.mixedMode == "manual" || !options.protectedRegions.isEmpty { return options.protectedRegions }
+        guard let analysis = analyzePage(cgDoc: doc, page: page, useANE: options.aiLayoutDetect, includeSkew: false) else {
+            throw NSError(domain: "LeafClearPDF", code: 54, userInfo: [NSLocalizedDescriptionKey: "第 \(page) 页插图检测失败"])
+        }
+        return analysis.regions.map { NormalizedRect(x: $0.x, y: $0.y, w: $0.w, h: $0.h, points: $0.points) }
+    }
+
     /// Analyzes a single page for skew angle and illustration/image regions (returned in normalized 0..1 coordinates).
     /// Unified native-scale analysis (matching v35.html RD) across both single-page and batch detection.
     func analyzePage(docId: String, page: Int, useANE: Bool = false, includeSkew: Bool = true) -> PageAnalysisResult? {
         guard let entry = entry(for: docId),
-              let localDoc = CGPDFDocument(entry.url as CFURL) else { return nil }
+              let localDoc = entry.workerDocument() else { return nil }
         return analyzePage(cgDoc: localDoc, page: page, useANE: useANE, includeSkew: includeSkew)
     }
 
@@ -365,7 +448,7 @@ final class DocumentStore {
                 return true
             }
             if rendered, let normRegions = VisionIntelligence.detectImageRegionsANE(rgba800: rgba800) {
-                let boxes = normRegions.map { PageAnalysisResult.Box(x: $0.x, y: $0.y, w: $0.w, h: $0.h) }
+                let boxes = normRegions.map { PageAnalysisResult.Box(x: $0.x, y: $0.y, w: $0.w, h: $0.h, points: $0.points) }
                 return PageAnalysisResult(page: page, detectedAngle: 0.0, regions: boxes)
             }
         }
@@ -401,7 +484,7 @@ final class DocumentStore {
         } else {
             normRegions = RegionDetector.detectNormalized(rgba: rgba, width: w, height: h, scaleFactor: scaleFactor)
         }
-        let boxes = normRegions.map { PageAnalysisResult.Box(x: $0.x, y: $0.y, w: $0.w, h: $0.h) }
+        let boxes = normRegions.map { PageAnalysisResult.Box(x: $0.x, y: $0.y, w: $0.w, h: $0.h, points: $0.points) }
         return PageAnalysisResult(page: page, detectedAngle: angle, regions: boxes)
     }
 
@@ -410,7 +493,7 @@ final class DocumentStore {
     func detectIAMaskDocument(docId: String) -> Bool {
         guard let entry = entry(for: docId), entry.pageCount > 0 else { return false }
         guard ScanPipeline.hasMaskKey(in: entry.url) else { return false }
-        guard let localDoc = CGPDFDocument(entry.url as CFURL) else { return false }
+        guard let localDoc = entry.workerDocument() else { return false }
         let n = min(entry.pageCount, 8)
         var samples: [Int] = []
         for k in 0..<n {
@@ -435,13 +518,12 @@ final class DocumentStore {
     ) -> [Int: [NormalizedRect]] {
         guard let entry = entry(for: docId), entry.pageCount > 0 else { return [:] }
         let total = entry.pageCount
-        let url = entry.url
         var result: [Int: [NormalizedRect]] = [:]
         let rLock = NSLock()
         var nextPage = 1
         var completed = 0
 
-        let maxWorkers = useANE ? 4 : 8
+        let maxWorkers = 4
         let workerCount = max(1, min(min(ProcessInfo.processInfo.activeProcessorCount, maxWorkers), total))
         let group = DispatchGroup()
         let queue = DispatchQueue(label: "com.local.LeafClearPDF.batchAnalyze", qos: .userInitiated, attributes: .concurrent)
@@ -450,7 +532,7 @@ final class DocumentStore {
             group.enter()
             queue.async {
                 defer { group.leave() }
-                var workerDoc: CGPDFDocument? = CGPDFDocument(url as CFURL)
+                var workerDoc = entry.workerDocument()
                 var pagesSinceRecycle = 0
                 while true {
                     if cancelToken?.isCancelled == true { break }
@@ -464,7 +546,7 @@ final class DocumentStore {
                     rLock.unlock()
                     autoreleasepool {
                         if pagesSinceRecycle >= 16 {
-                            workerDoc = CGPDFDocument(url as CFURL)
+                            workerDoc = entry.workerDocument()
                             pagesSinceRecycle = 0
                         }
                         guard let docRef = workerDoc else { return }
@@ -472,7 +554,7 @@ final class DocumentStore {
                         let analysis = self.analyzePage(cgDoc: docRef, page: p, useANE: useANE, includeSkew: false)
                         rLock.lock()
                         if let boxes = analysis?.regions, !boxes.isEmpty {
-                            result[p] = boxes.map { NormalizedRect(x: $0.x, y: $0.y, w: $0.w, h: $0.h) }
+                            result[p] = boxes.map { NormalizedRect(x: $0.x, y: $0.y, w: $0.w, h: $0.h, points: $0.points) }
                         }
                         completed += 1
                         let done = completed

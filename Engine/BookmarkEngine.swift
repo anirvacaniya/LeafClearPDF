@@ -2,71 +2,15 @@ import Foundation
 import PDFKit
 
 enum BookmarkEngine {
-    /// Losslessly writes updated bookmarks back to a PDF file using PDFKit without re-encoding page content.
+    /// Losslessly writes updated bookmarks back to a PDF file using object-level editing without re-encoding page content.
     static func saveBookmarks(
         sourceURL: URL,
         destinationURL: URL,
         bookmarks: [BookmarkItem],
         preserveCreationDate: Date? = nil
     ) throws {
-        guard let doc = PDFDocument(url: sourceURL) else {
-            throw NSError(domain: "LeafClearPDF", code: 30, userInfo: [NSLocalizedDescriptionKey: "无法加载源 PDF 以保存书签"])
-        }
-        let pageCount = doc.pageCount
-        guard pageCount > 0 else {
-            throw NSError(domain: "LeafClearPDF", code: 31, userInfo: [NSLocalizedDescriptionKey: "PDF 不包含任何页面"])
-        }
-
-        // Build a fresh PDFDocument referencing the original pages losslessly so PDFKit
-        // serializes our new outlineRoot cleanly instead of keeping stale source /Outlines.
-        let outDoc = PDFDocument()
-        for i in 0..<pageCount {
-            if let page = doc.page(at: i) {
-                outDoc.insert(page, at: i)
-            }
-        }
-
-        if !bookmarks.isEmpty {
-            let root = PDFOutline()
-            outDoc.outlineRoot = root
-            var stack: [(level: Int, node: PDFOutline)] = [(-1, root)]
-
-            for item in bookmarks {
-                let outline = PDFOutline()
-                outline.label = item.title
-                outline.isOpen = true
-                let lvl = max(0, item.level)
-                while let last = stack.last, last.level >= lvl {
-                    stack.removeLast()
-                }
-                let parent = stack.last?.node ?? root
-                parent.insertChild(outline, at: parent.numberOfChildren)
-
-                let clampedIdx = max(0, min(pageCount - 1, item.page - 1))
-                if let page = outDoc.page(at: clampedIdx) {
-                    let bounds = page.bounds(for: .mediaBox)
-                    outline.destination = PDFDestination(page: page, at: CGPoint(x: 0, y: bounds.maxY))
-                }
-                stack.append((lvl, outline))
-            }
-        }
-
-        let dir = destinationURL.deletingLastPathComponent()
-        let tmpURL = dir.appendingPathComponent(".leafclear_bm_\(UUID().uuidString).pdf")
-        defer { try? FileManager.default.removeItem(at: tmpURL) }
-
-        let ok = outDoc.write(to: tmpURL)
-        guard ok else {
-            throw NSError(domain: "LeafClearPDF", code: 32, userInfo: [NSLocalizedDescriptionKey: "写入书签失败：\(destinationURL.lastPathComponent)"])
-        }
-        if FileManager.default.fileExists(atPath: destinationURL.path) {
-            _ = try FileManager.default.replaceItemAt(destinationURL, withItemAt: tmpURL)
-        } else {
-            try FileManager.default.moveItem(at: tmpURL, to: destinationURL)
-        }
-        if let cdate = preserveCreationDate {
-            try? FileManager.default.setAttributes([.creationDate: cdate], ofItemAtPath: destinationURL.path)
-        }
+        _ = try PDFObjectEditor.edit(source: sourceURL, destination: destinationURL,
+                                     bookmarks: bookmarks, creation: preserveCreationDate)
     }
 
     struct ParseResult {
@@ -96,14 +40,13 @@ enum BookmarkEngine {
         return index...end
     }
 
-    /// Parses Tab- or 2-space-indented outline text into BookmarkItems with per-line diagnostics
+    /// Parses Tab-indented outline text into BookmarkItems with per-line diagnostics
     /// matching the original PDF书签编辑器 rules (first item level=0, level <= prevLevel+1).
     static func parseTextDetailed(_ text: String, maxPage: Int) -> ParseResult {
         var result: [BookmarkItem] = []
         var warnings: [String] = []
         let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         let lines = normalized.components(separatedBy: "\n")
-        var counter = 0
         var prevLevel = -1
 
         for (lineIdx, rawLine) in lines.enumerated() {
@@ -112,23 +55,9 @@ enum BookmarkEngine {
 
             var rawLevel = 0
             var idx = rawLine.startIndex
-            var spaceRun = 0
-            while idx < rawLine.endIndex {
-                let ch = rawLine[idx]
-                if ch == "\t" {
-                    rawLevel += 1
-                    spaceRun = 0
-                    idx = rawLine.index(after: idx)
-                } else if ch == " " {
-                    spaceRun += 1
-                    if spaceRun == 2 {
-                        rawLevel += 1
-                        spaceRun = 0
-                    }
-                    idx = rawLine.index(after: idx)
-                } else {
-                    break
-                }
+            while idx < rawLine.endIndex && rawLine[idx] == "\t" {
+                rawLevel += 1
+                idx = rawLine.index(after: idx)
             }
 
             let rest = String(rawLine[idx...])
@@ -171,8 +100,7 @@ enum BookmarkEngine {
             }
             prevLevel = level
 
-            counter += 1
-            result.append(BookmarkItem(id: "bm_txt_\(counter)", title: title, page: page, level: level))
+            result.append(BookmarkItem(id: "bm_txt_\(UUID().uuidString)", title: title, page: page, level: level))
         }
         return ParseResult(items: result, warnings: warnings)
     }

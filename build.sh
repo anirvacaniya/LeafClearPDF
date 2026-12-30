@@ -114,6 +114,7 @@ swiftc -target "$LEAFCLEAR_TARGET" -O \
   "$ROOT/Engine/RegionDetector.swift" \
   "$ROOT/Engine/DocumentStore.swift" \
   "$ROOT/Engine/PDFRawJBIG2Reader.swift" \
+  "$ROOT/Engine/PDFObjectEditor.swift" \
   "$ROOT/Engine/PDFWriter.swift" \
   "$ROOT/Engine/BookmarkEngine.swift" \
   "$ROOT/Engine/ImageExtractor.swift" \
@@ -154,7 +155,7 @@ if [[ -f "$ROOT/App/AppIcon.icns" ]]; then
   cp "$ROOT/App/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 fi
 
-cp "$ROOT/Vendor/pdf-lib/dist/pdf-lib.min.js" "$APP_BUNDLE/Contents/Resources/"
+cp "$ROOT/Engine/PDFEdit.js" "$ROOT/Vendor/pdf-lib/dist/pdf-lib.min.js" "$APP_BUNDLE/Contents/Resources/"
 cp "$ROOT/Vendor/pdf-lib/LICENSE.md" "$APP_BUNDLE/Contents/Resources/pdf-lib-LICENSE.md"
 SIGN_IDENTITY="$(resolve_signing_identity)"
 xattr -cr "$APP_BUNDLE" 2>/dev/null || true

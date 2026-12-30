@@ -198,6 +198,13 @@ struct ScanExportOptions: Codable, Equatable {
     }
 }
 
+extension ScanExportOptions {
+    // Detect on the actual deskewed page, without a second downsampled render.
+    var needsRasterDetection: Bool {
+        mode == "mono" && mixedLayout && mixedMode != "manual" && protectedRegions.isEmpty && !aiLayoutDetect
+    }
+}
+
 struct CompressOptions: Codable {
     var codec: String = "jbig2_lossless" // "jbig2_lossless" | "jbig2_lossy" | "ccitt_g4"
     var dpi: Double = 0.0                // 0 = native resolution (no downsampling)
@@ -241,6 +248,7 @@ struct PageAnalysisResult: Codable {
         let y: Double
         let w: Double
         let h: Double
+        var points: [NormalizedPoint]? = nil
     }
     let page: Int
     let detectedAngle: Float
@@ -296,11 +304,19 @@ enum ScanPipeline {
         parsePageRangeStrict(rangeStr, totalPages: totalPages) ?? Array(1...max(1, totalPages))
     }
 
+    static func cropBounds(w: Int, h: Int, rect: NormalizedRect) -> (x: Int, y: Int, width: Int, height: Int) {
+        func pixels(_ fraction: Double, _ length: Int) -> Int {
+            Int((max(0, min(1, fraction)) * Double(length)).rounded())
+        }
+        let x = min(w - 1, pixels(rect.x, w))
+        let y = min(h - 1, pixels(rect.y, h))
+        // The web crop rounds the two endpoints independently.
+        return (x, y, max(1, pixels(rect.x + rect.w, w) - x), max(1, pixels(rect.y + rect.h, h) - y))
+    }
+
     static func cropBuffer<T>(_ src: [T], w: Int, h: Int, rect: NormalizedRect, fill: T) -> ([T], Int, Int) {
-        let x0 = max(0, min(w - 1, Int((rect.x * Double(w)).rounded())))
-        let y0 = max(0, min(h - 1, Int((rect.y * Double(h)).rounded())))
-        let cw = max(8, min(w - x0, Int((rect.w * Double(w)).rounded())))
-        let ch = max(8, min(h - y0, Int((rect.h * Double(h)).rounded())))
+        guard w > 0, h > 0 else { return (src, w, h) }
+        let (x0, y0, cw, ch) = cropBounds(w: w, h: h, rect: rect)
         if x0 == 0 && y0 == 0 && cw == w && ch == h { return (src, w, h) }
         var out = [T](repeating: fill, count: cw * ch)
         for y in 0..<ch {
@@ -516,13 +532,17 @@ enum ScanPipeline {
         h: Int,
         appliedAngle: Float,
         options: ScanExportOptions,
-        effectiveUpscale: Float
+        effectiveUpscale: Float,
+        detecting: (([UInt32]) -> Void)? = nil
     ) -> [UInt32] {
         let n = w * h
         var colorBuf = rgba
-        if options.autoLevel > 0 {
-            colorBuf.withUnsafeMutableBufferPointer { d in
-                lc_auto_level_rgba(d.baseAddress, Int32(n), Int32(options.autoLevel))
+        if options.removeBorder {
+            let paper = gray.withUnsafeBufferPointer { lc_paper_color_gray($0.baseAddress, Int32(w), Int32(h)) }
+            colorBuf.withUnsafeMutableBufferPointer { dst in
+                rgba.withUnsafeBufferPointer { src in
+                    lc_remove_borders_rgba(src.baseAddress, dst.baseAddress, Int32(w), Int32(h), paper)
+                }
             }
         }
         if abs(appliedAngle) > 0.02 {
@@ -535,6 +555,12 @@ enum ScanPipeline {
                 }
             }
             colorBuf = rot
+        }
+        detecting?(colorBuf)
+        if options.autoLevel > 0 {
+            colorBuf.withUnsafeMutableBufferPointer { d in
+                lc_auto_level_rgba(d.baseAddress, Int32(n), Int32(options.autoLevel))
+            }
         }
         if options.smoothRadius > 0.05 {
             colorBuf.withUnsafeMutableBufferPointer { d in
@@ -600,6 +626,21 @@ enum ScanPipeline {
         return curRGBA
     }
 
+    /// Page resources are inherited as a whole from the nearest Pages ancestor.
+    /// A Form XObject has its own resource scope and must not walk the page tree.
+    static func resources(of dict: CGPDFDictionaryRef, inherit: Bool) -> CGPDFDictionaryRef? {
+        var node = dict
+        var visited = Set<CGPDFDictionaryRef>()
+        while visited.insert(node).inserted {
+            var resources: CGPDFDictionaryRef?
+            if CGPDFDictionaryGetDictionary(node, "Resources", &resources) { return resources }
+            var parent: CGPDFDictionaryRef?
+            guard inherit, CGPDFDictionaryGetDictionary(node, "Parent", &parent), let parent else { break }
+            node = parent
+        }
+        return nil
+    }
+
     /// Shared recursive XObject walker for Image streams (optionally descending into Form XObjects).
     static func walkImageXObjects(
         in rootDict: CGPDFDictionaryRef,
@@ -608,8 +649,7 @@ enum ScanPipeline {
     ) {
         func scan(_ dict: CGPDFDictionaryRef, depth: Int) {
             guard depth <= maxDepth else { return }
-            var res: CGPDFDictionaryRef?
-            guard CGPDFDictionaryGetDictionary(dict, "Resources", &res), let res else { return }
+            guard let res = resources(of: dict, inherit: depth == 0) else { return }
             var xobjs: CGPDFDictionaryRef?
             guard CGPDFDictionaryGetDictionary(res, "XObject", &xobjs), let xobjs else { return }
 
@@ -676,12 +716,9 @@ enum ScanPipeline {
         }
         guard maxImgW >= 64, maxImgH >= 64 else { return fallback }
 
-        let mediaLong = max(media.width, media.height)
-        let mediaShort = min(media.width, media.height)
-        let imgLong = max(maxImgW, maxImgH)
-        let imgShort = min(maxImgW, maxImgH)
-        let baseScale = max(imgLong / mediaLong, imgShort / mediaShort)
-        return max(1.0, min(12.0, baseScale))
+        // v35 pgBase uses the visible viewport, including rotation and cropping.
+        let (w,h) = visiblePageSize(cgPage: cgPage)
+        return max(maxImgW, maxImgH) / max(1, max(w,h))
     }
 
     /// 1:1 port of v35.html scl(pw, ph, up, pv, bs): returns (scale, width, height, u = renderedW / (pw * bs)).
@@ -704,24 +741,6 @@ enum ScanPipeline {
         return (sc, w, h, max(0.1, u))
     }
 
-    /// Returns true if the page's sole/dominant XObject is a 1-bit monochrome scan (JBIG2/CCITT/1-bit Flate).
-    static func isPureSingle1BitPage(cgPage: CGPDFPage) -> Bool {
-        guard let pageDict = cgPage.dictionary else { return false }
-        var imageCount = 0
-        var oneBitCount = 0
-        walkImageXObjects(in: pageDict, maxDepth: 1) { _, sd in
-            var iw: CGPDFInteger = 0, ih: CGPDFInteger = 0
-            guard CGPDFDictionaryGetInteger(sd, "Width", &iw), CGPDFDictionaryGetInteger(sd, "Height", &ih), iw >= 64, ih >= 64 else { return }
-            imageCount += 1
-            var isMask: CGPDFBoolean = 0
-            let hasMask = CGPDFDictionaryGetBoolean(sd, "ImageMask", &isMask) && isMask != 0
-            var bpc: CGPDFInteger = 0
-            let is1Bit = CGPDFDictionaryGetInteger(sd, "BitsPerComponent", &bpc) && bpc == 1
-            if hasMask || is1Bit { oneBitCount += 1 }
-        }
-        return imageCount == 1 && oneBitCount == 1
-    }
-
     /// Draws `cgPage` into `ctx` filling `(0, 0, pixelWidth, pixelHeight)` while honoring `/CropBox` and `/Rotate`.
     static func drawPDFPage(_ cgPage: CGPDFPage, into ctx: CGContext, pixelWidth: Int, pixelHeight: Int, crisp1Bit: Bool = false) {
         let (visW, visH) = visiblePageSize(cgPage: cgPage)
@@ -739,8 +758,41 @@ enum ScanPipeline {
             preserveAspectRatio: false
         )
         ctx.concatenate(t1x)
-        ctx.drawPDFPage(cgPage)
+        if !crisp1Bit, pixelWidth * pixelHeight >= 2_000_000, let scan = lc_copy_page_scan(cgPage) {
+            let angle = (cgPage.rotationAngle % 360 + 360) % 360
+            if !lc_draw_resampled_scan(scan, ctx, angle) {
+                ctx.draw(scan, in: cgPage.getBoxRect(.cropBox))
+            }
+        } else {
+            ctx.drawPDFPage(cgPage)
+        }
         ctx.restoreGState()
+    }
+
+    /// A stopped export has no user-approved replacement target. Publish a complete
+    /// sibling file exclusively, retrying if a concurrent export took the same name.
+    static func writeExport(to url: URL, partial: Bool, write: (URL) throws -> Void) throws -> URL {
+        guard partial else {
+            try write(url)
+            return url
+        }
+        let dir = url.deletingLastPathComponent()
+        let ext = url.pathExtension
+        let staged = dir.appendingPathComponent(".leafclear_partial_\(UUID().uuidString)").appendingPathExtension(ext)
+        defer { try? FileManager.default.removeItem(at: staged) }
+        try write(staged)
+        let base = url.deletingPathExtension().lastPathComponent
+        var index = 1
+        while true {
+            let suffix = index == 1 ? "_partial" : "_partial_\(index)"
+            let target = dir.appendingPathComponent(base + suffix).appendingPathExtension(ext)
+            if renamex_np(staged.path, target.path, UInt32(RENAME_EXCL)) == 0 { return target }
+            let code = errno
+            guard code == EEXIST else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [NSFilePathErrorKey: target.path])
+            }
+            index += 1
+        }
     }
 
     static func exportProcessedPDF(
@@ -759,6 +811,7 @@ enum ScanPipeline {
         guard let probeDoc = CGPDFDocument(sourceURL as CFURL) else {
             throw NSError(domain: "LeafClearPDF", code: 50, userInfo: [NSLocalizedDescriptionKey: "无法打开源 PDF"])
         }
+        try DocumentStore.checkExport(probeDoc)
         let totalPages = probeDoc.numberOfPages
         guard totalPages > 0 else {
             throw NSError(domain: "LeafClearPDF", code: 51, userInfo: [NSLocalizedDescriptionKey: "PDF 没有页面"])
@@ -813,7 +866,29 @@ enum ScanPipeline {
         // Reuse 1 CGPDFDocument per worker thread (recycled every 16 pages so CoreGraphics releases internal XObject caches).
         let cpuLimit = max(1, min(ProcessInfo.processInfo.activeProcessorCount, 8))
         let highResCap = (options.dpi <= 0 || options.dpi >= 250) ? min(cpuLimit, 6) : cpuLimit
-        let workerCount = max(1, min(highResCap, count))
+        // CoreGraphics decodes the underlying image and full-resolution mask per
+        // worker, even at low output DPI. Sample past the cover before scheduling.
+        var workerCount = min(highResCap, count)
+        for idx in Set([0, min(1, count - 1), count / 2, count - 1]) {
+            let number = targetPages[idx]
+            guard let page = probeDoc.page(at: number) else { continue }
+            let o = perPageOptions[number] ?? options
+            let (w, h) = visiblePageSize(cgPage: page)
+            let native = nativeScaleForPage(cgPage: page)
+            let scale = options.dpi > 0 ? CGFloat(options.dpi) / 72 : native
+            let up = o.iaMaskMode && o.mode != "mono" ? o.colorUpscale : o.upscale
+            let rendered = renderScale(visW: w, visH: h, baseScale: scale, upscale: up, isPreview: false)
+            // Allow about 32 million active pixels across workers. The decoder
+            // may still allocate at native size when downsampling to a low DPI.
+            let decoded = Int(min(36_000_000, max(1, w * h * native * native)))
+            let pixels = max(decoded, rendered.width * rendered.height)
+            workerCount = min(workerCount, max(1, 32_000_000 / pixels))
+            if planIAMask(for: page) != nil { workerCount = min(workerCount, 3) }
+        }
+        if targetPages.contains(where: { p in
+            let o = perPageOptions[p] ?? options
+            return o.mixedLayout || o.upscale > 1.5
+        }) { workerCount = min(workerCount, 2) }
         progress?(0, count, "多核处理中（\(workerCount) 线程，共 \(count) 页）…")
         let group = DispatchGroup()
         let queue = DispatchQueue(label: "com.local.LeafClearPDF.export", qos: .userInitiated, attributes: .concurrent)
@@ -904,42 +979,21 @@ enum ScanPipeline {
             throw NSError(domain: "LeafClearPDF", code: 52, userInfo: [NSLocalizedDescriptionKey: "部分页面处理失败"])
         }
 
-        let actualOutputURL: URL
-        if cancelled {
-            let dir = outputURL.deletingLastPathComponent()
-            let base = outputURL.deletingPathExtension().lastPathComponent
-            actualOutputURL = dir.appendingPathComponent("\(base)_partial.pdf")
-            progress?(finalPages.count, count, "已停止，正在封装已完成的前 \(finalPages.count) 页…")
-        } else {
-            actualOutputURL = outputURL
-            progress?(count, count, "正在封装 PDF 文件…")
+        progress?(finalPages.count, count, cancelled ? "已停止，正在封装已完成的 \(finalPages.count) 页…" : "正在封装 PDF 文件…")
+        let pageMap = Dictionary(uniqueKeysWithValues: keptTargetPages.enumerated().map { ($0.element, $0.offset + 1) })
+        let finalBookmarks: [BookmarkItem] = options.writeBookmarks ? bookmarks.compactMap { bm in
+            guard let newPage = pageMap[bm.page] else { return nil }
+            return BookmarkItem(id: bm.id, title: bm.title, page: newPage, level: bm.level)
+        } : []
+        let actualOutputURL = try writeExport(to: outputURL, partial: cancelled) { url in
+            try NativePDFWriter.write(
+                pages: finalPages,
+                bookmarks: finalBookmarks,
+                uniformWidthPt: uniformTargetPt,
+                to: url,
+                preserveCreationDate: preserveCreationDate
+            )
         }
-
-        let finalBookmarks: [BookmarkItem]
-        if options.writeBookmarks && !bookmarks.isEmpty {
-            if keptTargetPages.count == totalPages && !cancelled {
-                finalBookmarks = bookmarks
-            } else {
-                var map: [Int: Int] = [:]
-                for (newIdx, origPage) in keptTargetPages.enumerated() {
-                    map[origPage] = newIdx + 1
-                }
-                finalBookmarks = bookmarks.compactMap { bm in
-                    guard let newPage = map[bm.page] else { return nil }
-                    return BookmarkItem(id: bm.id, title: bm.title, page: newPage, level: bm.level)
-                }
-            }
-        } else {
-            finalBookmarks = []
-        }
-
-        try NativePDFWriter.write(
-            pages: finalPages,
-            bookmarks: finalBookmarks,
-            uniformWidthPt: uniformTargetPt,
-            to: actualOutputURL,
-            preserveCreationDate: preserveCreationDate
-        )
 
         let outAttrs = try? FileManager.default.attributesOfItem(atPath: actualOutputURL.path)
         let outputBytes = (outAttrs?[.size] as? NSNumber)?.int64Value ?? 0
@@ -1049,8 +1103,10 @@ enum ScanPipeline {
         let crisp1Bit = isPureSingle1BitPage(cgPage: cgPage) && activeUp <= 1.01
 
         let n = w * h
-        let activeRegions = (options.mode == "mono" && options.mixedLayout) ? options.protectedRegions : []
-        let needsRGBA = (options.mode == "orig") || !activeRegions.isEmpty
+        let detectInline = options.needsRasterDetection
+        var activeRegions = detectInline ? [] : try DocumentStore.shared.regions(for: options, in: cgDoc, page: pageNumber)
+        // Match canvas luminance conversion instead of CoreGraphics DeviceGray.
+        let needsRGBA = detectInline || !crisp1Bit || options.mode == "orig" || !activeRegions.isEmpty
 
         var rgba: [UInt32] = []
         var gray = [UInt8](repeating: 255, count: n)
@@ -1116,13 +1172,14 @@ enum ScanPipeline {
             return PDFOutputPage(pageWidthPt: outPageW, pageHeightPt: outPageH, image: .jpegRGB(data: jpeg, width: finalW, height: finalH), ocrLines: ocrLines)
         }
 
+        if !detectInline && activeRegions.isEmpty { rgba = [] }
         // Gray or Mono via 1:1 v35.html multi-core C DSP pipeline
         var appliedAngle: Float = 0
         var processed = processGrayWithHardware(gray: gray, w: w, h: h, options: options, effectiveUpscale: effectiveU, appliedAngle: &appliedAngle)
 
         // Mixed mode: composite crisp JPEG illustration overlays on top of monochrome JBIG2/G4 base (matching v35.html)
         var overlays: [PDFPageOverlay] = []
-        if !activeRegions.isEmpty {
+        if detectInline || !activeRegions.isEmpty {
             let colorBuf = prepareMixedColorBuffer(
                 rgba: rgba,
                 gray: gray,
@@ -1130,11 +1187,16 @@ enum ScanPipeline {
                 h: h,
                 appliedAngle: appliedAngle,
                 options: options,
-                effectiveUpscale: effectiveU
+                effectiveUpscale: effectiveU,
+                detecting: detectInline ? { pixels in
+                    activeRegions = RegionDetector.detectNormalized(rgba: pixels, width: w, height: h, scaleFactor: Double(effectiveU))
+                } : nil
             )
             rgba = []
 
-            let cropRect = options.crop ?? NormalizedRect(x: 0, y: 0, w: 1, h: 1)
+            let crop = cropBounds(w: w, h: h, rect: options.crop ?? NormalizedRect(x: 0, y: 0, w: 1, h: 1))
+            let cropRect = NormalizedRect(x: Double(crop.x)/Double(w), y: Double(crop.y)/Double(h),
+                                          w: Double(crop.width)/Double(w), h: Double(crop.height)/Double(h))
             for r in activeRegions {
                 let rx0 = max(0.0, min(1.0, r.x))
                 let ry0 = max(0.0, min(1.0, r.y))
@@ -1146,7 +1208,7 @@ enum ScanPipeline {
                 let py1 = max(py0 + 1, min(h, Int((ry1 * Double(h)).rounded(.up))))
                 let rw = px1 - px0
                 let rh = py1 - py0
-                guard rw >= 8, rh >= 8 else { continue }
+                guard rw > 0, rh > 0 else { continue }
 
                 if r.isAxisAlignedRect {
                     for y in py0..<py1 {
@@ -1193,18 +1255,19 @@ enum ScanPipeline {
                         }
                     }
                 }
-                if let jpeg = Self.encodeRGBAToJPEG(rgba: finalPatch, width: finalPW, height: finalPH, quality: options.jpegQuality) {
-                    let mappedRect = NormalizedRect(
-                        x: (ix0 - cropRect.x) / cropRect.w,
-                        y: (iy0 - cropRect.y) / cropRect.h,
-                        w: (ix1 - ix0) / cropRect.w,
-                        h: (iy1 - iy0) / cropRect.h
-                    )
-                    let mappedPoly: [NormalizedPoint]? = r.isAxisAlignedRect ? nil : r.quadPoints.map {
-                        NormalizedPoint(x: ($0.x - cropRect.x) / cropRect.w, y: ($0.y - cropRect.y) / cropRect.h)
-                    }
-                    overlays.append(PDFPageOverlay(rect: mappedRect, image: .jpegRGB(data: jpeg, width: finalPW, height: finalPH), points: mappedPoly))
+                guard let jpeg = Self.encodeRGBAToJPEG(rgba: finalPatch, width: finalPW, height: finalPH, quality: options.jpegQuality) else {
+                    throw NSError(domain: "LeafClearPDF", code: 55, userInfo: [NSLocalizedDescriptionKey: "插图编码失败"])
                 }
+                let mappedRect = NormalizedRect(
+                    x: (ix0 - cropRect.x) / cropRect.w,
+                    y: (iy0 - cropRect.y) / cropRect.h,
+                    w: (ix1 - ix0) / cropRect.w,
+                    h: (iy1 - iy0) / cropRect.h
+                )
+                let mappedPoly: [NormalizedPoint]? = r.isAxisAlignedRect ? nil : r.quadPoints.map {
+                    NormalizedPoint(x: ($0.x - cropRect.x) / cropRect.w, y: ($0.y - cropRect.y) / cropRect.h)
+                }
+                overlays.append(PDFPageOverlay(rect: mappedRect, image: .jpegRGB(data: jpeg, width: finalPW, height: finalPH), points: mappedPoly))
             }
         }
 

@@ -24,6 +24,7 @@ struct ImageExtractResult: Codable {
     let elapsedMs: Double
     let wasCancelled: Bool
     let items: [ExtractedImageItem]
+    var failedCount: Int = 0
 }
 
 enum ImageExtractor {
@@ -59,9 +60,11 @@ enum ImageExtractor {
         guard let doc = CGPDFDocument(pdfURL as CFURL) else {
             throw NSError(domain: "LeafClearPDF", code: 40, userInfo: [NSLocalizedDescriptionKey: "无法打开 PDF 文件"])
         }
+        try DocumentStore.checkExport(doc, rewriting: false)
         let pageCount = doc.numberOfPages
         try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
 
+        var failedCount = 0
         var skippedSmall = 0
         var wasCancelled = false
         var seenStreams = Set<UInt>()
@@ -77,8 +80,8 @@ enum ImageExtractor {
 
         for pageIdx in 1...max(1, pageCount) {
             if cancelCheck?() == true {
+                pngGroup.wait()
                 if orderedResults.isEmpty {
-                    pngGroup.wait()
                     throw NSError(domain: "LeafClearPDF", code: 999, userInfo: [NSLocalizedDescriptionKey: "已取消提取"])
                 }
                 wasCancelled = true
@@ -128,19 +131,19 @@ enum ImageExtractor {
                             case .jpegEncoded:
                                 let fname = "\(baseName).jpg"
                                 let outURL = outputDir.appendingPathComponent(fname)
-                                if (try? data.write(to: outURL)) != nil {
+                                if (try? data.write(to: outURL, options: .withoutOverwriting)) != nil {
                                     resultsLock.lock()
                                     orderedResults.append(ExtractedImageItem(name: fname, path: outURL.path, format: "JPG", width: Int(wInt), height: Int(hInt), bytes: data.count, isMono: false))
                                     resultsLock.unlock()
-                                }
+                                } else { failedCount += 1 }
                             case .JPEG2000:
                                 let fname = "\(baseName).jp2"
                                 let outURL = outputDir.appendingPathComponent(fname)
-                                if (try? data.write(to: outURL)) != nil {
+                                if (try? data.write(to: outURL, options: .withoutOverwriting)) != nil {
                                     resultsLock.lock()
                                     orderedResults.append(ExtractedImageItem(name: fname, path: outURL.path, format: "JP2", width: Int(wInt), height: Int(hInt), bytes: data.count, isMono: false))
                                     resultsLock.unlock()
-                                }
+                                } else { failedCount += 1 }
                             case .raw:
                                 resultsLock.lock()
                                 let slotIdx = orderedResults.count
@@ -168,7 +171,7 @@ enum ImageExtractor {
                                 pngQueue.async {
                                     defer { pngSem.signal(); pngGroup.leave() }
                                     autoreleasepool {
-                                        if let png = Self.encodeRawJobToPNG(job), (try? png.write(to: job.outURL)) != nil {
+                                        if let png = Self.encodeRawJobToPNG(job), (try? png.write(to: job.outURL, options: .withoutOverwriting)) != nil {
                                             let item = ExtractedImageItem(
                                                 name: job.fname,
                                                 path: job.outURL.path,
@@ -185,9 +188,9 @@ enum ImageExtractor {
                                     }
                                 }
                             @unknown default:
-                                break
+                                failedCount += 1
                             }
-                        }
+                        } else { failedCount += 1 }
                     }
 
                     // Recursively extract attached /Mask and /SMask image streams (e.g. IA 1-bit text masks)
@@ -203,12 +206,7 @@ enum ImageExtractor {
 
                 func scanResources(_ dict: CGPDFDictionaryRef, depth: Int) {
                     guard depth < 8 else { return }
-                    var resObj: CGPDFObjectRef?
-                    guard CGPDFDictionaryGetObject(dict, "Resources", &resObj),
-                          let resObj,
-                          CGPDFObjectGetType(resObj) == .dictionary else { return }
-                    var resDict: CGPDFDictionaryRef?
-                    guard CGPDFObjectGetValue(resObj, .dictionary, &resDict), let resDict else { return }
+                    guard let resDict = ScanPipeline.resources(of: dict, inherit: depth == 0) else { return }
 
                     var xobjDict: CGPDFDictionaryRef?
                     guard CGPDFDictionaryGetDictionary(resDict, "XObject", &xobjDict), let xobjDict else { return }
@@ -250,6 +248,33 @@ enum ImageExtractor {
                 }
 
                 scanResources(pageDict, depth: 0)
+                // Annotation appearances are separate form streams. A button may
+                // have multiple named appearance states under /N, /R or /D.
+                func scanAppearance(_ object: CGPDFObjectRef, depth: Int) {
+                    guard depth < 4 else { return }
+                    var stream: CGPDFStreamRef?
+                    var states: CGPDFDictionaryRef?
+                    if CGPDFObjectGetValue(object, .stream, &stream), let stream,
+                       let dict = CGPDFStreamGetDictionary(stream) {
+                        scanResources(dict, depth: 1)
+                    } else if CGPDFObjectGetValue(object, .dictionary, &states), let states {
+                        CGPDFDictionaryApplyBlock(states, { _, value, _ in
+                            scanAppearance(value, depth: depth + 1)
+                            return true
+                        }, nil)
+                    }
+                }
+                var annotations: CGPDFArrayRef?
+                if CGPDFDictionaryGetArray(pageDict, "Annots", &annotations), let annotations {
+                    for index in 0..<CGPDFArrayGetCount(annotations) {
+                        var annotation: CGPDFDictionaryRef?
+                        var appearance: CGPDFObjectRef?
+                        if CGPDFArrayGetDictionary(annotations, index, &annotation), let annotation,
+                           CGPDFDictionaryGetObject(annotation, "AP", &appearance), let appearance {
+                            scanAppearance(appearance, depth: 0)
+                        }
+                    }
+                }
             }
             if wasCancelled { break }
         }
@@ -285,7 +310,7 @@ enum ImageExtractor {
             outputDir: outputDir.path,
             elapsedMs: elapsedMs,
             wasCancelled: wasCancelled,
-            items: items
+            items: items, failedCount: failedCount + orderedResults.count - items.count
         )
     }
 

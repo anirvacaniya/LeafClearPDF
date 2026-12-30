@@ -19,7 +19,6 @@ struct OCRTextBox: Codable, Equatable {
 /// 2. Native macOS Vision `VNRecognizeTextRequest` for CJK + English OCR (PDF invisible text layer & TXT export).
 enum VisionIntelligence {
     private static let modelLock = NSLock()
-    private static let predictionLock = NSLock()
     private static var cachedLayoutModel: MLModel?
     private static var didAttemptLoadModel = false
 
@@ -128,12 +127,18 @@ enum VisionIntelligence {
         return nil
     }
 
-    /// Clears cached CoreML model so newly downloaded or removed models take effect immediately.
-    static func reloadLayoutModel() {
+    /// Core ML can still be reading weights during warm-up or prediction. Keep the
+    /// on-disk change and cache invalidation in the same critical section as loading.
+    static func updateLayoutModelFiles(_ update: () throws -> Void) rethrows {
         modelLock.lock()
+        defer { modelLock.unlock() }
         cachedLayoutModel = nil
         didAttemptLoadModel = false
-        modelLock.unlock()
+        try update()
+    }
+
+    static func reloadLayoutModel() {
+        updateLayoutModelFiles {}
     }
 
     /// Pre-loads the PP-DocLayoutV4 CoreML model on a background queue at app launch if installed.
@@ -323,7 +328,9 @@ enum VisionIntelligence {
         let sz = 800
         guard rgba.count >= sz * sz * 4, let model = loadLayoutModel() else { return nil }
 
-        let preferredType = model.modelDescription.inputDescriptionsByName["pixel_values"]?.multiArrayConstraint?.dataType ?? .float32
+        let preferredType = modelLock.withLock {
+            model.modelDescription.inputDescriptionsByName["pixel_values"]?.multiArrayConstraint?.dataType ?? .float32
+        }
         let arrType: MLMultiArrayDataType = (preferredType == .float16) ? .float16 : .float32
         guard let arr = try? MLMultiArray(shape: [1, 3, 800, 800], dataType: arrType) else { return nil }
         let inStrides = arr.strides.map(\.intValue)
@@ -403,9 +410,11 @@ enum VisionIntelligence {
             return nil
         }
 
-        predictionLock.lock()
-        let predictionOut = try? model.prediction(from: input)
-        predictionLock.unlock()
+        let predictionOut = modelLock.withLock { () -> MLFeatureProvider? in
+            // An install or removal can invalidate the model while preparing the input.
+            guard cachedLayoutModel === model else { return nil }
+            return try? model.prediction(from: input)
+        }
 
         guard let out = predictionOut,
               let logits = out.featureValue(for: "logits")?.multiArrayValue,
@@ -933,6 +942,7 @@ extension ScanPipeline {
         guard let probeDoc = CGPDFDocument(sourceURL as CFURL) else {
             throw NSError(domain: "LeafClearPDF", code: 60, userInfo: [NSLocalizedDescriptionKey: "无法打开源 PDF"])
         }
+        try DocumentStore.checkExport(probeDoc, rewriting: false)
         let totalPages = probeDoc.numberOfPages
         guard totalPages > 0 else {
             throw NSError(domain: "LeafClearPDF", code: 61, userInfo: [NSLocalizedDescriptionKey: "PDF 没有页面"])
@@ -1023,10 +1033,7 @@ extension ScanPipeline {
 
                         if var cgImg = ocrCGImg {
                             if let crop = effOpts.crop {
-                                let cx = max(0, min(w - 1, Int((crop.x * Double(w)).rounded())))
-                                let cy = max(0, min(h - 1, Int((crop.y * Double(h)).rounded())))
-                                let cw = max(16, min(w - cx, Int((crop.w * Double(w)).rounded())))
-                                let ch = max(16, min(h - cy, Int((crop.h * Double(h)).rounded())))
+                                let (cx, cy, cw, ch) = cropBounds(w: w, h: h, rect: crop)
                                 if let cropped = cgImg.cropping(to: CGRect(x: cx, y: cy, width: cw, height: ch)) {
                                     cgImg = cropped
                                 }
@@ -1065,17 +1072,10 @@ extension ScanPipeline {
             throw NSError(domain: "LeafClearPDF", code: 999, userInfo: [NSLocalizedDescriptionKey: "OCR 导出已取消"])
         }
 
-        let actualOutputURL: URL
-        if cancelled {
-            let dir = outputURL.deletingLastPathComponent()
-            let base = outputURL.deletingPathExtension().lastPathComponent
-            actualOutputURL = dir.appendingPathComponent("\(base)_partial.txt")
-        } else {
-            actualOutputURL = outputURL
-        }
-
         let finalContent = blocks.joined(separator: "\n\n") + "\n"
-        try finalContent.write(to: actualOutputURL, atomically: true, encoding: .utf8)
+        let actualOutputURL = try writeExport(to: outputURL, partial: cancelled) { url in
+            try finalContent.write(to: url, atomically: true, encoding: .utf8)
+        }
         let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
         return OCRExportSummary(
             outputPath: actualOutputURL.path,

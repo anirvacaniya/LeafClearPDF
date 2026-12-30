@@ -119,7 +119,7 @@ extension ScanPipeline {
         return Data(out)
     }
 
-    static func encodeJBIG2(binarized: [UInt8], width: Int, height: Int, lossy: Bool) throws -> Data {
+    static func encodeJBIG2(binarized: [UInt8], width: Int, height: Int, lossy: Bool, structure: Bool = false) throws -> Data {
         let n = width * height
         let cap = (n >> 2) + 65536
 
@@ -136,7 +136,17 @@ extension ScanPipeline {
                 free(workPtr)
                 free(outPtr)
             }
-            let len = binarized.withUnsafeBufferPointer { px in
+            // The scan tool removes isolated pixels before symbol clustering.
+            // Structure optimization already handles its separate denoise option.
+            var pixels = binarized
+            if !structure {
+                pixels.withUnsafeMutableBufferPointer { dst in
+                    binarized.withUnsafeBufferPointer { src in
+                        lc_denoise(src.baseAddress, dst.baseAddress, Int32(width), Int32(height))
+                    }
+                }
+            }
+            let len = pixels.withUnsafeBufferPointer { px in
                 Int(lc_jb2sym(px.baseAddress, Int32(width), Int32(height), workPtr, Int32(workCap), outPtr, Int32(outCap)))
             }
             if len > 0 {
@@ -183,7 +193,8 @@ extension ScanPipeline {
         putBE32(&stream, UInt32(width))
         putBE32(&stream, UInt32(height))
         stream.append(contentsOf: [UInt8](repeating: 0, count: 8))
-        stream.append(1)
+        // Match each web tool’s page-information segment flags.
+        stream.append(structure ? 0 : 1)
         stream.append(0); stream.append(0)
 
         putSegHeader(&stream, num: 1, type: 38, dataLen: UInt32(26 + len))
@@ -197,6 +208,10 @@ extension ScanPipeline {
     }
 
     static func encodeRGBAToJPEG(rgba: [UInt32], width: Int, height: Int, quality: Double) -> Data? {
+        let q = Int32((min(1, max(0.30, quality)) * 100).rounded())
+        if let jpeg = rgba.withUnsafeBytes({ raw in
+            lc_copy_jpeg(raw.bindMemory(to: UInt8.self).baseAddress, Int32(width), Int32(height), q)
+        }) { return jpeg as Data }
         let data = rgba.withUnsafeBytes { Data($0) }
         guard let provider = CGDataProvider(data: data as CFData) else { return nil }
         let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
@@ -232,7 +247,13 @@ extension ScanPipeline {
         guard let dest = CGImageDestinationCreateWithData(out as CFMutableData, UTType.jpeg.identifier as CFString, 1, nil) else {
             return nil
         }
-        let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: max(0.2, min(1.0, quality))]
+        // Browser canvas uses IJG quality. ImageIO's factor is nonlinear (0.60
+        // yields roughly IJG 86). Match mean luminance quantization in 5% steps.
+        let factors: [Double] = [0.21,0.25,0.28,0.31,0.33,0.35,0.37,0.40,0.43,0.47,0.51,0.58,0.67,0.86,1]
+        let position = (min(1, max(0.30, quality)) - 0.30) * 20
+        let index = min(Int(position), factors.count - 2)
+        let factor = factors[index] + (factors[index+1] - factors[index]) * (position - Double(index))
+        let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: factor]
         CGImageDestinationAddImage(dest, image, opts as CFDictionary)
         guard CGImageDestinationFinalize(dest) else { return nil }
         return out as Data

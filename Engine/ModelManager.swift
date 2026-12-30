@@ -187,7 +187,6 @@ final class ModelManager: NSObject, URLSessionDownloadDelegate {
                         userInfo: [NSLocalizedDescriptionKey: "Select a .mlmodelc, .mlpackage, or .zip containing PP-DocLayoutV4"]
                     )
                 }
-                VisionIntelligence.reloadLayoutModel()
                 VisionIntelligence.warmUpInBackground()
                 let bytes = Self.directorySize(at: Self.layoutModelURL)
                 self.setState(.installed(sizeBytes: bytes))
@@ -198,11 +197,20 @@ final class ModelManager: NSObject, URLSessionDownloadDelegate {
     }
 
     func removeInstalledModel() {
-        if FileManager.default.fileExists(atPath: Self.layoutModelURL.path) {
-            try? FileManager.default.removeItem(at: Self.layoutModelURL)
+        switch state {
+        case .downloading, .installing: return
+        default: break
         }
-        VisionIntelligence.reloadLayoutModel()
-        refreshState()
+        do {
+            try VisionIntelligence.updateLayoutModelFiles {
+                if FileManager.default.fileExists(atPath: Self.layoutModelURL.path) {
+                    try FileManager.default.removeItem(at: Self.layoutModelURL)
+                }
+            }
+            refreshState()
+        } catch {
+            setState(.failed(error.localizedDescription))
+        }
     }
 
     // MARK: - URLSessionDownloadDelegate
@@ -265,7 +273,6 @@ final class ModelManager: NSObject, URLSessionDownloadDelegate {
 
         do {
             try installFromZip(tmpZip)
-            VisionIntelligence.reloadLayoutModel()
             VisionIntelligence.warmUpInBackground()
             let bytes = Self.directorySize(at: Self.layoutModelURL)
             setState(.installed(sizeBytes: bytes))
@@ -360,7 +367,10 @@ final class ModelManager: NSObject, URLSessionDownloadDelegate {
 
         let totalEntries = Int(readU16(eocdOff + 10))
         var cdOff = Int(readU32(eocdOff + 16))
-        let destStandard = destDir.standardizedFileURL.path
+        // Resolve the existing parent once. On macOS /private/tmp and /tmp can
+        // otherwise standardize differently for a not-yet-created child.
+        let root = destDir.resolvingSymlinksInPath().standardizedFileURL
+        let destStandard = root.path
         let destPrefix = destStandard.hasSuffix("/") ? destStandard : destStandard + "/"
 
         for _ in 0..<totalEntries {
@@ -389,7 +399,7 @@ final class ModelManager: NSObject, URLSessionDownloadDelegate {
                 throw NSError(domain: "LeafClearPDF.ModelManager", code: 29, userInfo: [NSLocalizedDescriptionKey: "Unsafe ZIP path: \(entryName)"])
             }
 
-            let outURL = destDir.appendingPathComponent(entryName).standardizedFileURL
+            let outURL = root.appendingPathComponent(entryName).standardizedFileURL
             guard outURL.path == destStandard || outURL.path.hasPrefix(destPrefix) else {
                 throw NSError(domain: "LeafClearPDF.ModelManager", code: 29, userInfo: [NSLocalizedDescriptionKey: "Unsafe ZIP path outside destination: \(entryName)"])
             }
@@ -451,10 +461,12 @@ final class ModelManager: NSObject, URLSessionDownloadDelegate {
         let backup = Self.modelsDirectory.appendingPathComponent(".tmp-\(UUID().uuidString)", isDirectory: true)
         defer { try? fm.removeItem(at: backup) }
         try fm.copyItem(at: sourceModelDir, to: backup)
-        if fm.fileExists(atPath: dest.path) {
-            _ = try fm.replaceItemAt(dest, withItemAt: backup)
-        } else {
-            try fm.moveItem(at: backup, to: dest)
+        try VisionIntelligence.updateLayoutModelFiles {
+            if fm.fileExists(atPath: dest.path) {
+                _ = try fm.replaceItemAt(dest, withItemAt: backup)
+            } else {
+                try fm.moveItem(at: backup, to: dest)
+            }
         }
     }
 

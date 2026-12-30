@@ -59,7 +59,8 @@ enum RegionDetector {
             let y1 = max(y0, min(1.0, Double(r.bb.3) / fh))
             let rw = x1 - x0, rh = y1 - y0
             guard rw > 1e-4, rh > 1e-4 else { return nil }
-            return NormalizedRect(x: x0, y: y0, w: rw, h: rh)
+            let points = r.pts.map { NormalizedPoint(x: max(0,min(1,$0.0/fw)), y: max(0,min(1,$0.1/fh))) }
+            return NormalizedRect(x: x0, y: y0, w: rw, h: rh, points: points)
         }
     }
 
