@@ -633,14 +633,15 @@ final class StudioSidebarNSView: LeafFlippedView {
         if isEmpty { return }
 
         bmCountLabel.stringValue = L10n.t("共 \(vm.bookmarks.count) 条", "\(vm.bookmarks.count) items")
-        let listSig = "\(vm.docInfo?.docId ?? "")|" + vm.bookmarks.map { "\($0.id):\($0.title):\($0.page):\($0.level)" }.joined(separator: ";")
+        let listSig = "\(vm.pageOrder)|" + "\(vm.docInfo?.docId ?? "")|" + vm.bookmarks.map { "\($0.id):\($0.title):\($0.page):\($0.level)" }.joined(separator: ";")
         if listSig != lastBookmarkSignature {
             lastBookmarkSignature = listSig
             for v in bmStack.arrangedSubviews {
                 bmStack.removeArrangedSubview(v)
                 v.removeFromSuperview()
             }
-            for bm in vm.bookmarks {
+            for var bm in vm.bookmarks {
+                bm.page = vm.displayPage(bm.page)
                 let row = LeafReadOnlyBookmarkRow(bookmark: bm, isCurrentPage: bm.page == vm.currentPage) { [weak self] page in
                     self?.vm.goToPage(page)
                 }

@@ -32,7 +32,7 @@ extension AppViewModel {
         selectedBookmarkIDs = [target.id]
         lastClickedBookmarkIdx = nextIdx
         if activeMode == .scan {
-            goToPage(target.page)
+            goToPage(displayPage(target.page))
         }
     }
 
@@ -46,12 +46,12 @@ extension AppViewModel {
 
     func addBookmarkAtCurrentPage() {
         pushUndoSnapshot()
-        let item = BookmarkItem(id: "bm_\(UUID().uuidString.prefix(8))", title: L10n.t("第 \(currentPage) 页", "Page \(currentPage)"), page: currentPage, level: 0)
-        if let idx = primarySelectedBookmarkIndex() {
-            bookmarks.insert(item, at: idx + 1)
-        } else {
-            bookmarks.append(item)
-        }
+        let anchor = primarySelectedBookmarkIndex()
+        let insertion = anchor.map { BookmarkEngine.subtreeRange(in: bookmarks, startingAt: $0).upperBound + 1 } ?? bookmarks.count
+        let level = anchor.map { bookmarks[$0].level } ?? 0
+        let item = BookmarkItem(id: "bm_\(UUID().uuidString)", title: L10n.t("第 \(currentPage) 页", "Page \(currentPage)"), page: sourcePage(currentPage), level: level)
+        bookmarks.insert(item, at: insertion)
+        lastClickedBookmarkIdx = insertion
         selectedBookmarkIDs = [item.id]
         editingBookmarkTitle = item.title
         editingBookmarkPage = "\(item.page)"
@@ -81,7 +81,7 @@ extension AppViewModel {
             lastClickedBookmarkIdx = index
         }
         if activeMode == .scan, let bm = bookmarks.first(where: { $0.id == id }) {
-            goToPage(bm.page)
+            goToPage(displayPage(bm.page))
         }
     }
 
@@ -145,8 +145,10 @@ extension AppViewModel {
         guard !idxs.isEmpty else { return }
         let sel = idxs.map { bookmarks[$0] }
         let minLv = sel.map(\.level).min() ?? 0
+        bookmarkClipboardSource = docInfo?.docId
         bookmarkClipboard = sel.map {
-            BookmarkItem(id: $0.id, title: $0.title, page: $0.page, level: max(0, $0.level - minLv))
+            BookmarkItem(id: $0.id, title: $0.title, page: $0.page, level: max(0, $0.level - minLv),
+                         sourceOutlineID: $0.sourceOutlineID ?? $0.id)
         }
         showToast(L10n.t("已复制 \(sel.count) 条书签", "Copied \(sel.count) bookmarks"), kind: .info)
     }
@@ -156,8 +158,10 @@ extension AppViewModel {
         guard !idxs.isEmpty else { return }
         let sel = idxs.map { bookmarks[$0] }
         let minLv = sel.map(\.level).min() ?? 0
+        bookmarkClipboardSource = docInfo?.docId
         bookmarkClipboard = sel.map {
-            BookmarkItem(id: $0.id, title: $0.title, page: $0.page, level: max(0, $0.level - minLv))
+            BookmarkItem(id: $0.id, title: $0.title, page: $0.page, level: max(0, $0.level - minLv),
+                         sourceOutlineID: $0.sourceOutlineID ?? $0.id)
         }
         deleteSelectedBookmarks()
         showToast(L10n.t("已剪切 \(sel.count) 条书签", "Cut \(sel.count) bookmarks"), kind: .info)
@@ -168,18 +172,21 @@ extension AppViewModel {
         pushUndoSnapshot()
         let insertIdx: Int
         let baseLevel: Int
-        if let lastIdx = bookmarks.lastIndex(where: { selectedBookmarkIDs.contains($0.id) }) {
-            let sub = BookmarkEngine.subtreeRange(in: bookmarks, startingAt: lastIdx)
-            insertIdx = sub.upperBound + 1
-            baseLevel = bookmarks[lastIdx].level
+        let replacing = expandedSelectedBookmarkIndices()
+        if let first = replacing.first {
+            baseLevel = bookmarks[first].level
+            insertIdx = first
+            for index in replacing.reversed() { bookmarks.remove(at: index) }
         } else {
             insertIdx = bookmarks.count
             baseLevel = 0
         }
         let clones = bookmarkClipboard.map {
-            BookmarkItem(id: "bm_\(UUID().uuidString.prefix(8))", title: $0.title, page: $0.page, level: max(0, min(6, $0.level + baseLevel)))
+            BookmarkItem(id: "bm_\(UUID().uuidString.prefix(8))", title: $0.title, page: min(docInfo?.pageCount ?? Int.max, max(1, $0.page)), level: $0.level + baseLevel,
+                         sourceOutlineID: bookmarkClipboardSource == docInfo?.docId ? $0.sourceOutlineID : nil)
         }
         bookmarks.insert(contentsOf: clones, at: insertIdx)
+        lastClickedBookmarkIdx = insertIdx
         selectedBookmarkIDs = Set(clones.map(\.id))
         syncBookmarksToStore()
         showToast(L10n.t("已粘贴 \(clones.count) 条书签", "Pasted \(clones.count) bookmarks"))
@@ -217,13 +224,15 @@ extension AppViewModel {
     }
 
     func applyBookmarkOffset() {
-        guard let info = docInfo, bookmarkOffset != 0 else { return }
+        guard docInfo != nil, bookmarkOffset != 0 else { return }
         pushUndoSnapshot()
         let useAll = selectedBookmarkIDs.isEmpty
         var count = 0
         for i in bookmarks.indices {
             if useAll || selectedBookmarkIDs.contains(bookmarks[i].id) {
-                bookmarks[i].page = max(1, min(info.pageCount, bookmarks[i].page + bookmarkOffset))
+                // The web editor retains out-of-range values until PDF serialization.
+                let (page, overflow) = bookmarks[i].page.addingReportingOverflow(bookmarkOffset)
+                bookmarks[i].page = overflow ? (bookmarkOffset > 0 ? Int.max : 1) : max(1, page)
                 count += 1
             }
         }
@@ -271,12 +280,16 @@ extension AppViewModel {
             bookmarks.append(contentsOf: detailed.items)
         }
         selectedBookmarkIDs = Set(detailed.items.map(\.id))
+        lastClickedBookmarkIdx = bookmarks.count - 1
+        editingBookmarkID = nil
         syncBookmarksToStore()
         let warnNote = detailed.warnings.isEmpty ? "" : L10n.t("（\(detailed.warnings.count) 条提示）", " (\(detailed.warnings.count) warnings)")
         showToast(L10n.t("\(replace ? "替换" : "追加")导入了 \(detailed.items.count) 条书签\(warnNote)", "\(replace ? "Replaced with" : "Appended") \(detailed.items.count) bookmarks\(warnNote)"))
     }
 
     func exportBookmarksJSON() {
+        guard let id = docInfo?.docId, let entry = DocumentStore.shared.entry(for: id),
+              canExport(entry, rewriting: false) else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.json]
         let base = docInfo.map { Self.safeExportBaseName(from: URL(fileURLWithPath: $0.path)) } ?? "bookmarks"
@@ -286,7 +299,8 @@ extension AppViewModel {
             guard let self else { return }
             do {
                 let data = try BookmarkEngine.encodeJSON(self.bookmarks, source: self.docInfo?.name ?? base)
-                try data.write(to: url)
+                try data.write(to: url, options: .atomic)
+                self.lastExportURL = url
                 self.showToast(L10n.t("已导出 \(self.bookmarks.count) 条书签至 JSON", "Exported \(self.bookmarks.count) bookmarks to JSON"))
             } catch {
                 self.showToast(L10n.t("导出失败：\(error.localizedDescription)", "Export failed: \(error.localizedDescription)"), kind: .error)
@@ -316,6 +330,7 @@ extension AppViewModel {
 
     func saveBookmarksLosslessDialog() {
         guard let docId = docInfo?.docId, let entry = DocumentStore.shared.entry(for: docId) else { return }
+        guard canExport(entry) else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.pdf]
         let base = Self.safeExportBaseName(from: entry.url)
@@ -323,7 +338,7 @@ extension AppViewModel {
         panel.title = L10n.t("无损保存书签至 PDF", "Save Bookmarks Losslessly to PDF")
         panel.prompt = L10n.t("导出 PDF", "Export PDF")
         presentSavePanel(panel) { [weak self] dest in
-            guard let self else { return }
+            guard let self, self.docInfo?.docId == docId else { return }
             let bms = self.bookmarks
             let src = entry.url
             let cdate = entry.creationDate
@@ -331,11 +346,13 @@ extension AppViewModel {
                 do {
                     try BookmarkEngine.saveBookmarks(sourceURL: src, destinationURL: dest, bookmarks: bms, preserveCreationDate: cdate)
                     DispatchQueue.main.async { [weak self] in
+                        guard self?.docInfo?.docId == docId else { return }
                         self?.showToast(L10n.t("书签已无损写回：\(dest.lastPathComponent)", "Saved bookmarks to \(dest.lastPathComponent)"))
-                        NSWorkspace.shared.activateFileViewerSelecting([dest])
+                        self?.lastExportURL = dest
                     }
                 } catch {
                     DispatchQueue.main.async { [weak self] in
+                        guard self?.docInfo?.docId == docId else { return }
                         self?.showToast(L10n.t("保存失败：\(error.localizedDescription)", "Save failed: \(error.localizedDescription)"), kind: .error)
                     }
                 }

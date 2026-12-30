@@ -135,6 +135,7 @@ extension AppViewModel {
         let isIA = src.iaMaskMode
         for p in targetPages {
             var dst = pageOverrides[p] ?? defaultOptions
+            let ownAutoRegions = dst.mixedMode == "auto" ? dst.protectedRegions : []
             let dstUsesSmooth = (dst.mode != "mono" || dst.mixedLayout)
             switch scope {
             case .pageAdjust:
@@ -144,6 +145,7 @@ extension AppViewModel {
                 dst.removeBorder = src.removeBorder
                 dst.mixedLayout = src.mixedLayout
                 dst.mixedMode = src.mixedMode
+                if p != currentPage { dst.protectedRegions = src.mixedMode == "manual" ? src.protectedRegions : ownAutoRegions }
                 dst.aiLayoutDetect = src.aiLayoutDetect
                 dst.crop = src.crop
             case .toneParams:
@@ -170,11 +172,10 @@ extension AppViewModel {
             case .all:
                 let keepSavedAL = dst.savedAutoLevel
                 let keepSmooth = dst.smoothRadius
-                let keepRegions = dst.protectedRegions
                 dst = src
                 dst.savedAutoLevel = keepSavedAL
-                if p != currentPage {
-                    dst.protectedRegions = keepRegions
+                if p != currentPage && src.mixedMode == "auto" {
+                    dst.protectedRegions = ownAutoRegions
                 }
                 if !(src.mode != "mono" || src.mixedLayout) {
                     dst.smoothRadius = keepSmooth
@@ -197,6 +198,7 @@ extension AppViewModel {
     struct ConfigFilePayload: Codable {
         var defaultOptions: ScanExportOptions
         var pageOverrides: [String: ScanExportOptions]
+        var pageOrder: [Int]? = nil
     }
 
     private static func sanitizeOptions(_ raw: ScanExportOptions) -> ScanExportOptions {
@@ -222,6 +224,11 @@ extension AppViewModel {
         o.upscale = max(1.0, min(3.0, o.upscale.isFinite ? o.upscale : 1.0))
         o.colorUpscale = max(0.1, min(2.0, o.colorUpscale.isFinite ? o.colorUpscale : 1.0))
         o.jpegQuality = max(0.30, min(0.95, o.jpegQuality.isFinite ? o.jpegQuality : 0.60))
+        o.dpi = min(2400, max(0, o.dpi))
+        o.protectedRegions = o.protectedRegions.compactMap {
+            let region = NormalizedRect(points: $0.quadPoints)
+            return region.w > 0 && region.h > 0 ? region : nil
+        }
         if let c = o.crop {
             if !(c.x >= 0 && c.y >= 0 && c.w > 0 && c.h > 0 && c.x + c.w <= 1.001 && c.y + c.h <= 1.001) {
                 o.crop = nil
@@ -246,21 +253,28 @@ extension AppViewModel {
         return trimmed.isEmpty ? "LeafClear_Export" : trimmed
     }
 
-    /// Presents an NSSavePanel asynchronously as a window sheet so it never deadlocks inside button mouseUp / timers.
+    // An incoming Finder open event can change the active document even
+    // while a modal sheet is pending. Bind the confirmation to its owner.
+    func documentBoundAction(_ onConfirm: @escaping (URL) -> Void) -> (URL) -> Void {
+        let owner = docInfo?.docId
+        return { [weak self] url in
+            guard let self, self.docInfo?.docId == owner else { return }
+            onConfirm(url)
+        }
+    }
+
     func presentSavePanel(_ panel: NSSavePanel, onConfirm: @escaping (URL) -> Void) {
-        let targetDir = preferredDirectoryURL
-        if let dir = targetDir {
-            panel.directoryURL = dir
+        let owner = docInfo?.docId
+        let confirm = documentBoundAction { [weak self] url in
+            self?.rememberDirectory(from: url)
+            onConfirm(url)
         }
         DispatchQueue.main.async { [weak self] in
-            guard self != nil else { return }
-            if let dir = targetDir {
-                panel.directoryURL = dir
-            }
+            guard let self, self.docInfo?.docId == owner else { return }
+            if let dir = self.preferredDirectoryURL { panel.directoryURL = dir }
             let handler: (NSApplication.ModalResponse) -> Void = { response in
                 guard response == .OK, let url = panel.url else { return }
-                self?.rememberDirectory(from: url)
-                onConfirm(url)
+                confirm(url)
             }
             if let win = NSApp.keyWindow ?? NSApp.mainWindow {
                 panel.beginSheetModal(for: win, completionHandler: handler)
@@ -270,28 +284,8 @@ extension AppViewModel {
         }
     }
 
-    /// Presents an NSOpenPanel asynchronously as a window sheet.
     func presentOpenPanel(_ panel: NSOpenPanel, onConfirm: @escaping (URL) -> Void) {
-        let targetDir = preferredDirectoryURL
-        if let dir = targetDir {
-            panel.directoryURL = dir
-        }
-        DispatchQueue.main.async { [weak self] in
-            guard self != nil else { return }
-            if let dir = targetDir {
-                panel.directoryURL = dir
-            }
-            let handler: (NSApplication.ModalResponse) -> Void = { response in
-                guard response == .OK, let url = panel.url else { return }
-                self?.rememberDirectory(from: url)
-                onConfirm(url)
-            }
-            if let win = NSApp.keyWindow ?? NSApp.mainWindow {
-                panel.beginSheetModal(for: win, completionHandler: handler)
-            } else {
-                panel.begin(completionHandler: handler)
-            }
-        }
+        presentSavePanel(panel, onConfirm: onConfirm)
     }
 
     /// Thread-safe throttle for high-frequency background progress callbacks (e.g. 538-page IA pass-through in 115ms).
@@ -313,20 +307,49 @@ extension AppViewModel {
         }
     }
 
+    func configData() throws -> Data {
+        let payload = ConfigFilePayload(defaultOptions: defaultOptions,
+            pageOverrides: Dictionary(uniqueKeysWithValues: pageOverrides.map { (String($0.key),$0.value) }),
+            pageOrder: pageOrder)
+        let native = try JSONEncoder().encode(payload)
+        var root = try JSONSerialization.jsonObject(with: native) as? [String:Any] ?? [:]
+        root["v"] = 1
+        root["file"] = docInfo?.name
+        root["pages"] = pageOrder.count
+        root["ia"] = defaultOptions.iaMaskMode ? 1 : 0
+        let codec = ["jbig2_lossless":"jb2", "jbig2_lossy":"jb2l", "ccitt_g4":"g4"]
+        root["opt"] = ["m":codec[defaultOptions.monoCodec] ?? "jb2", "q":String(Int((defaultOptions.jpegQuality * 100).rounded()))]
+        var rows = [[String:Any]]()
+        for (i,source) in pageOrder.enumerated() {
+            let o = effectiveOptions(for:i+1)
+            var row: [String:Any] = ["pg":source-1, "mode":o.mode == "orig" ? "keep" : o.mode,
+                "al":o.autoLevel, "rot":o.autoRotate ? 1 : 0, "eg":o.removeBorder ? 1 : 0,
+                "mx":o.mixedLayout ? 1 : 0, "mxm":o.mixedMode == "manual" ? "man" : "auto",
+                "thr":o.thrMode == "fixed" ? "fix" : (o.thrMode == "adaptive" ? "ad" : "otsu"),
+                "t":o.fixedThr, "ar":o.adaptWin, "ac":o.adaptOff, "br":o.brightness, "ct":o.contrast,
+                "sm":Int((o.smoothRadius / 0.075).rounded()), "sharp":o.sharpen, "sr":o.sharpRadius,
+                "md":o.detailEnhance, "blur":o.blur, "dn":o.denoise, "ang":o.manualAngle,
+                "inv":o.invert ? 1 : 0, "up":o.upscale, "cup":o.colorUpscale]
+            if let c = o.crop { row["cr"] = [c.x,c.y,c.x+c.w,c.y+c.h] }
+            if o.mixedMode == "manual" { row["mr"] = o.protectedRegions.map { $0.quadPoints.map { [$0.x,$0.y] } } }
+            row["alb"] = o.savedAutoLevel
+            rows.append(row)
+        }
+        root["S"] = rows
+        return try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted,.sortedKeys])
+    }
+
     func exportConfigJSON() {
+        guard docInfo != nil else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.json]
         panel.nameFieldStringValue = "leafclear-config.json"
         panel.title = L10n.t("导出扫描优化配置", "Export Scan Config")
         presentSavePanel(panel) { [weak self] url in
             guard let self else { return }
-            let strMap = Dictionary(uniqueKeysWithValues: self.pageOverrides.map { (String($0.key), $0.value) })
-            let payload = ConfigFilePayload(defaultOptions: self.defaultOptions, pageOverrides: strMap)
-            let enc = JSONEncoder()
-            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
             do {
-                let data = try enc.encode(payload)
-                try data.write(to: url)
+                try self.configData().write(to: url, options: .atomic)
+                self.lastExportURL = url
                 self.showToast(L10n.t("配置已导出至 \(url.lastPathComponent)", "Exported config to \(url.lastPathComponent)"))
             } catch {
                 self.showToast(L10n.t("导出配置失败：\(error.localizedDescription)", "Failed to export config: \(error.localizedDescription)"), kind: .error)
@@ -345,10 +368,20 @@ extension AppViewModel {
     }
 
     func importConfigFromURL(_ url: URL) {
+        guard let info = docInfo else {
+            showToast(L10n.t("请先打开 PDF，再导入配置", "Open a PDF before importing its settings"), kind: .warning)
+            return
+        }
         do {
             let data = try Data(contentsOf: url)
             if let payload = try? JSONDecoder().decode(ConfigFilePayload.self, from: data) {
+                let order = payload.pageOrder ?? Array(1...info.pageCount)
+                guard order.count == info.pageCount, Set(order) == Set(1...info.pageCount) else {
+                    throw NSError(domain: "LeafClearPDF", code: 72, userInfo: [NSLocalizedDescriptionKey: "配置页数或页序无效"])
+                }
                 pushUndoSnapshot()
+                setPageOrder(order)
+                selectedPages = [currentPage]
                 defaultOptions = Self.sanitizeOptions(payload.defaultOptions)
                 pageOverrides = [:]
                 let maxPages = docInfo?.pageCount ?? Int.max
@@ -370,30 +403,31 @@ extension AppViewModel {
                   let sArr = jsonObj["S"] as? [[String: Any]] else {
                 throw NSError(domain: "LeafClearPDF", code: 71, userInfo: [NSLocalizedDescriptionKey: "不是有效的配置文件"])
             }
-            if let total = docInfo?.pageCount, sArr.count != total {
+            let total = info.pageCount
+            if sArr.count != total || (jsonObj["pages"] as? Int ?? total) != total {
                 throw NSError(domain: "LeafClearPDF", code: 72, userInfo: [NSLocalizedDescriptionKey: "页数不一致（配置 \(sArr.count) 页，当前 \(total) 页）"])
             }
-            pushUndoSnapshot()
-            var baseOpt = defaultOptions
+            var baseOpt = ScanExportOptions()
+            baseOpt.hardwareAccel = defaultOptions.hardwareAccel
             if let optDict = jsonObj["opt"] as? [String: Any] {
                 if let m = optDict["m"] as? String {
                     baseOpt.monoCodec = (m == "jb2l") ? "jbig2_lossy" : (m == "g4" ? "ccitt_g4" : "jbig2_lossless")
                 }
-                if let q = optDict["q"] as? Double {
+                if let q = (optDict["q"] as? Double) ?? Double(optDict["q"] as? String ?? ""), q.isFinite {
                     baseOpt.jpegQuality = max(0.30, min(0.95, q / 100.0))
                 }
             }
             let iaFlag = ((jsonObj["ia"] as? Int) ?? 0) != 0
             baseOpt.iaMaskMode = iaFlag
             var importedOverrides: [Int: ScanExportOptions] = [:]
+            var order = [Int]()
             var seen = Set<Int>()
             for (idx, item) in sArr.enumerated() {
                 let pg0 = (item["pg"] as? Int) ?? idx
-                let pg1 = pg0 + 1
-                guard pg1 >= 1 && pg1 <= sArr.count && !seen.contains(pg1) else {
+                guard pg0 >= 0 && pg0 < sArr.count && seen.insert(pg0).inserted else {
                     throw NSError(domain: "LeafClearPDF", code: 73, userInfo: [NSLocalizedDescriptionKey: "第 \(idx + 1) 项的页码无效或重复"])
                 }
-                seen.insert(pg1)
+                order.append(pg0 + 1)
                 var o = baseOpt
                 if let m = item["mode"] as? String {
                     o.mode = (m == "keep") ? "orig" : (m == "gray" ? "gray" : "mono")
@@ -412,9 +446,9 @@ extension AppViewModel {
                 if let br = item["br"] as? Double { o.brightness = Float(br) }
                 if let ct = item["ct"] as? Double { o.contrast = Float(ct) }
                 if let sm = item["sm"] as? Double { o.smoothRadius = Float(sm * 0.075) }
-                if let sh = item["sh"] as? Double { o.sharpen = Float(sh) }
+                if let sh = (item["sharp"] ?? item["sh"]) as? Double { o.sharpen = Float(sh) }
                 if let sr = item["sr"] as? Double { o.sharpRadius = Float(sr) }
-                if let de = item["de"] as? Double { o.detailEnhance = Float(de) }
+                if let de = (item["md"] ?? item["de"]) as? Double { o.detailEnhance = Float(de) }
                 if let bl = item["blur"] as? Double { o.blur = Float(bl) }
                 if let dn = item["dn"] as? Int { o.denoise = dn }
                 if let ang = item["ang"] as? Double { o.manualAngle = Float(ang) }
@@ -444,8 +478,12 @@ extension AppViewModel {
                         o.protectedRegions = parsedRegions
                     }
                 }
-                importedOverrides[pg1] = Self.sanitizeOptions(o)
+                o.savedAutoLevel = item["alb"] as? Int
+                importedOverrides[idx+1] = Self.sanitizeOptions(o)
             }
+            pushUndoSnapshot()
+            setPageOrder(order)
+            selectedPages = [currentPage]
             defaultOptions = Self.sanitizeOptions(baseOpt)
             pageOverrides = importedOverrides
             optionsRevision &+= 1
@@ -467,6 +505,7 @@ extension AppViewModel {
     func exportStudioPDFDialog(part: Bool = false) {
         guard !studioRunning else { return }
         guard let docId = docInfo?.docId, let entry = DocumentStore.shared.entry(for: docId) else { return }
+        guard canExport(entry) else { return }
         let resolvedRange: String
         let targetCount: Int
         if part {
@@ -500,18 +539,17 @@ extension AppViewModel {
         panel.prompt = L10n.t("开始导出", "Export")
 
         presentSavePanel(panel) { [weak self] dest in
-            guard let self, !self.studioRunning else { return }
+            guard let self, self.docInfo?.docId == docId, !self.studioRunning else { return }
             var opts = self.defaultOptions
             opts.dpi = self.activeOptions.dpi
             opts.monoCodec = self.activeOptions.monoCodec
             opts.jpegQuality = self.activeOptions.jpegQuality
             opts.uniformWidth = self.activeOptions.uniformWidth
             opts.writeBookmarks = self.activeOptions.writeBookmarks
-            opts.pageRange = resolvedRange
+            opts.pageRange = self.sourceRange(resolvedRange)
             opts.hardwareAccel = self.activeOptions.hardwareAccel
             opts.embedOCRText = self.activeOptions.embedOCRText
-            var overrides = self.pageOverrides
-            overrides[self.currentPage] = self.activeOptions
+            let overrides = self.sourceOverrides()
 
             let bms = self.bookmarks
             let src = entry.url
@@ -519,6 +557,7 @@ extension AppViewModel {
             let ownerDocId = docId
             let token = TaskCancelToken()
             let throttle = ProgressThrottle()
+            self.studioOwner = docId
             self.studioCancelToken = token
             self.studioRunning = true
             self.studioProgress = 0
@@ -541,6 +580,7 @@ extension AppViewModel {
                     ) { done, total, msg in
                         guard throttle.shouldEmit(done: done, total: total) else { return }
                         DispatchQueue.main.async { [weak self] in
+                            guard self?.studioCancelToken === token else { return }
                             self?.studioDonePages = done
                             self?.studioTotalPages = total
                             self?.studioProgress = total > 0 ? Double(done) / Double(total) : 0
@@ -549,20 +589,28 @@ extension AppViewModel {
                     }
                     DispatchQueue.main.async { [weak self] in
                         guard let self else { return }
+                        guard self.studioCancelToken === token else { return }
+                        self.studioOwner = nil
+                        self.studioCancelToken = nil
                         self.studioRunning = false
                         if self.docInfo?.docId == ownerDocId {
                             self.studioResult = summary
                         } else if let idx = self.sessions.firstIndex(where: { $0.id == ownerDocId }) {
                             self.sessions[idx].studioResult = summary
                         }
+                        self.lastExportURL = URL(fileURLWithPath: summary.outputPath)
                         if summary.wasPartial {
-                            self.showToast(L10n.t("已停止，已保存前 \(summary.pageCount) 页至 _partial.pdf", "Stopped — saved first \(summary.pageCount) pages"), kind: .warning)
+                            let name = URL(fileURLWithPath: summary.outputPath).lastPathComponent
+                            self.showToast(L10n.t("已停止，已保存 \(summary.pageCount) 页至 \(name)", "Stopped — saved \(summary.pageCount) pages to \(name)"), kind: .warning)
                         } else {
                             self.showToast(L10n.t("导出完成：节省 \(String(format: "%.1f%%", summary.savedPercent))", "Export complete: saved \(String(format: "%.1f%%", summary.savedPercent))"))
                         }
                     }
                 } catch {
                     DispatchQueue.main.async { [weak self] in
+                        guard self?.studioCancelToken === token else { return }
+                        self?.studioOwner = nil
+                        self?.studioCancelToken = nil
                         self?.studioRunning = false
                         self?.showToast(error.localizedDescription, kind: .warning)
                     }
@@ -580,6 +628,7 @@ extension AppViewModel {
     func exportOCRTextDialog() {
         guard !studioRunning else { return }
         guard let docId = docInfo?.docId, let entry = DocumentStore.shared.entry(for: docId) else { return }
+        guard canExport(entry, rewriting: false) else { return }
         let trimmedRange = activeOptions.pageRange.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedRange.isEmpty && ScanPipeline.parsePageRangeStrict(trimmedRange, totalPages: entry.pageCount) == nil {
             showToast(L10n.t("导出页码无效：「\(trimmedRange)」（支持如 1-10,12 / odd / even / all）", "Invalid page range: \"\(trimmedRange)\" (e.g. 1-10,12 / odd / even / all)"), kind: .error)
@@ -593,14 +642,14 @@ extension AppViewModel {
         panel.prompt = L10n.t("开始识别并导出", "Export Text")
 
         presentSavePanel(panel) { [weak self] dest in
-            guard let self, !self.studioRunning else { return }
-            let rangeStr = self.activeOptions.pageRange
+            guard let self, self.docInfo?.docId == docId, !self.studioRunning else { return }
+            let rangeStr = self.sourceRange(self.activeOptions.pageRange)
             let defOpts = self.defaultOptions
-            var overrides = self.pageOverrides
-            overrides[self.currentPage] = self.activeOptions
+            let overrides = self.sourceOverrides()
             let src = entry.url
             let token = TaskCancelToken()
             let throttle = ProgressThrottle()
+            self.studioOwner = docId
             self.studioCancelToken = token
             self.studioRunning = true
             self.studioProgress = 0
@@ -618,22 +667,30 @@ extension AppViewModel {
                     ) { done, total, msg in
                         guard throttle.shouldEmit(done: done, total: total) else { return }
                         DispatchQueue.main.async { [weak self] in
+                            guard self?.studioCancelToken === token else { return }
                             self?.studioProgress = total > 0 ? Double(done) / Double(total) : 0
                             self?.studioProgressMsg = msg
                         }
                     }
                     DispatchQueue.main.async { [weak self] in
+                        guard self?.studioCancelToken === token else { return }
+                        self?.studioOwner = nil
+                        self?.studioCancelToken = nil
                         self?.studioRunning = false
                         let sec = String(format: "%.1f", res.elapsedMs / 1000.0)
                         if res.wasPartial {
-                            self?.showToast(L10n.t("OCR 已停止，已导出前 \(res.pageCount) 页（\(res.totalChars) 字）", "OCR stopped — exported \(res.pageCount) pages (\(res.totalChars) chars)"), kind: .warning)
+                            let name = URL(fileURLWithPath: res.outputPath).lastPathComponent
+                            self?.showToast(L10n.t("OCR 已停止，已导出 \(res.pageCount) 页至 \(name)", "OCR stopped — saved \(res.pageCount) pages to \(name)"), kind: .warning)
                         } else {
                             self?.showToast(L10n.t("OCR 文本已导出：\(res.pageCount) 页 · \(res.totalChars) 字 · \(sec)s", "OCR exported: \(res.pageCount) pages · \(res.totalChars) chars · \(sec)s"))
                         }
-                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: res.outputPath)])
+                        self?.lastExportURL = URL(fileURLWithPath: res.outputPath)
                     }
                 } catch {
                     DispatchQueue.main.async { [weak self] in
+                        guard self?.studioCancelToken === token else { return }
+                        self?.studioOwner = nil
+                        self?.studioCancelToken = nil
                         self?.studioRunning = false
                         self?.showToast(error.localizedDescription, kind: .warning)
                     }
@@ -644,17 +701,18 @@ extension AppViewModel {
 
     // MARK: - Structure Optimize (结构优化)
 
-    func copyOptLogs() {
+    func copyOptLogs(to pasteboard: NSPasteboard = .general) {
         let text = optLogs.map { "[\($0.time)] \($0.message)" }.joined(separator: "\n")
         guard !text.isEmpty else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
         showToast(L10n.t("已复制运行日志", "Copied log to clipboard"), kind: .info)
     }
 
     func runStructureOptimizeDialog() {
         guard !optRunning else { return }
         guard let docId = docInfo?.docId, let entry = DocumentStore.shared.entry(for: docId) else { return }
+        guard canExport(entry) else { return }
 
         // Stage-first optimization (matching PDF结构优化器.html): optimize to temp file first, show KPIs, then save!
         let stagingDir = FileManager.default.temporaryDirectory
@@ -668,7 +726,7 @@ extension AppViewModel {
         var opts = CompressOptions()
         opts.codec = optCodec
         opts.dpi = optDpi
-        opts.denoise = optDenoise
+        opts.denoise = (!optPassThrough || optCodec == "jbig2_lossy") && optDenoise
         opts.uniformWidth = optUniformWidth
         opts.keepBookmarks = optKeepBookmarks
         opts.passThroughLossless = optPassThrough
@@ -679,6 +737,7 @@ extension AppViewModel {
         let ownerDocId = docId
         let token = TaskCancelToken()
         let throttle = ProgressThrottle()
+        optOwner = docId
         optCancelToken = token
         optRunning = true
         optProgress = 0
@@ -688,14 +747,15 @@ extension AppViewModel {
             ? L10n.t("JBIG2 有损符号字典", "JBIG2 Lossy")
             : (optCodec == "ccitt_g4" ? "CCITT G4" : L10n.t("JBIG2 无损", "JBIG2 Lossless"))
         let resDesc = optDpi <= 0 ? L10n.t("原分辨率", "Native DPI") : "\(Int(optDpi)) DPI"
+        let denoise = opts.denoise ? L10n.t(" · 降噪", " · Denoise") : ""
         let modeDesc = optPassThrough
-            ? L10n.t("原生图片流无损直通（不重采样像素，1-bit 流按 \(codecName) 重封）", "Lossless stream pass-through (no resampling; 1-bit encoded as \(codecName))")
+            ? L10n.t("保留页面对象 · \(codecName)\(denoise)", "Keep page objects · \(codecName)\(denoise)")
             : "\(codecName) · \(resDesc)"
         let widthDesc = optUniformWidth ? L10n.t("统一页宽", "Uniform width") : L10n.t("保留原页宽", "Original width")
         optLogs = [
             OptLogEntry(time: Self.timeStamp(), message: L10n.t("开始结构优化：\(entry.url.lastPathComponent)（\(entry.pageCount) 页，\(formatByteCount(entry.fileSize))）", "Starting optimization: \(entry.url.lastPathComponent) (\(entry.pageCount) pages, \(formatByteCount(entry.fileSize)))"), level: .dim),
             OptLogEntry(time: Self.timeStamp(), message: L10n.t("优化模式：\(modeDesc)", "Mode: \(modeDesc)"), level: .dim),
-            OptLogEntry(time: Self.timeStamp(), message: L10n.t("输出规范：/PageLayout /OneColumn · /OpenAction /FitH · \(widthDesc)", "Viewer hints: /PageLayout /OneColumn · /OpenAction /FitH · \(widthDesc)"), level: .dim)
+            OptLogEntry(time: Self.timeStamp(), message: L10n.t("页面宽度：\(widthDesc)", "Page width: \(widthDesc)"), level: .dim)
         ]
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -714,6 +774,7 @@ extension AppViewModel {
                     guard shouldLog || shouldProgress else { return }
                     DispatchQueue.main.async { [weak self] in
                         guard let self else { return }
+                        guard self.optCancelToken === token else { return }
                         if shouldProgress {
                             self.optProgress = total > 0 ? Double(done) / Double(total) : 0
                             self.optProgressMsg = msg
@@ -731,17 +792,27 @@ extension AppViewModel {
                 }
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
+                    guard self.optCancelToken === token else { return }
+                    self.optOwner = nil
+                    self.optCancelToken = nil
                     self.optRunning = false
+                    guard self.sessions.contains(where: { $0.id == ownerDocId }) else {
+                        try? FileManager.default.removeItem(at: stagingDir)
+                        return
+                    }
+                    let larger = summary.outputBytes > summary.inputBytes
+                    let delta = String(format: "%.1f%%", abs(summary.savedPercent))
+                    let change = larger ? L10n.t("增加 \(delta)", "increased \(delta)") : L10n.t("节省 \(delta)", "saved \(delta)")
                     let prefix = summary.wasPartial
                         ? L10n.t("已停止并暂存前 \(summary.pageCount) 页", "Stopped — staged first \(summary.pageCount) pages")
                         : L10n.t("优化完成（点击「保存 PDF…」导出）", "Optimization complete (click Save PDF…)")
                     let finishLog = OptLogEntry(
                         time: Self.timeStamp(),
                         message: L10n.t(
-                            "\(prefix)：\(formatByteCount(summary.inputBytes)) → \(formatByteCount(summary.outputBytes))（节省 \(String(format: "%.1f%%", summary.savedPercent))，耗时 \(String(format: "%.2f", summary.elapsedMs / 1000.0))s）",
-                            "\(prefix): \(formatByteCount(summary.inputBytes)) → \(formatByteCount(summary.outputBytes)) (saved \(String(format: "%.1f%%", summary.savedPercent)), \(String(format: "%.2f", summary.elapsedMs / 1000.0))s)"
+                            "\(prefix)：\(formatByteCount(summary.inputBytes)) → \(formatByteCount(summary.outputBytes))（\(change)，耗时 \(String(format: "%.2f", summary.elapsedMs / 1000.0))s）",
+                            "\(prefix): \(formatByteCount(summary.inputBytes)) → \(formatByteCount(summary.outputBytes)) (\(change), \(String(format: "%.2f", summary.elapsedMs / 1000.0))s)"
                         ),
-                        level: summary.wasPartial ? .warn : .ok
+                        level: summary.wasPartial || larger ? .warn : .ok
                     )
                     if self.docInfo?.docId == ownerDocId {
                         self.optResult = summary
@@ -750,12 +821,25 @@ extension AppViewModel {
                         self.sessions[idx].optResult = summary
                         self.sessions[idx].optLogs.append(finishLog)
                     }
-                    self.showToast(summary.wasPartial ? L10n.t("已停止并暂存部分页面，可点击保存", "Stopped — partial result ready to save") : L10n.t("结构优化完成，可点击「保存 PDF…」导出", "Optimization complete — click Save PDF…"), kind: summary.wasPartial ? .warning : .success)
+                    if summary.wasPartial {
+                        self.showToast(L10n.t("已停止并暂存部分页面，可点击保存", "Stopped — partial result ready to save"), kind: .warning)
+                    } else if larger {
+                        self.showToast(L10n.t("结果比原文件大 \(delta)，建议保留原件", "Output is \(delta) larger. Keep the source file."), kind: .warning)
+                    } else {
+                        self.showToast(L10n.t("结构优化完成，可点击「保存 PDF…」导出", "Optimization complete — click Save PDF…"))
+                    }
                 }
             } catch {
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
+                    guard self.optCancelToken === token else { return }
+                    self.optOwner = nil
+                    self.optCancelToken = nil
                     self.optRunning = false
+                    guard self.sessions.contains(where: { $0.id == ownerDocId }) else {
+                        try? FileManager.default.removeItem(at: stagingDir)
+                        return
+                    }
                     let errLog = OptLogEntry(time: Self.timeStamp(), message: L10n.t("优化中止：\(error.localizedDescription)", "Optimization aborted: \(error.localizedDescription)"), level: .err)
                     if self.docInfo?.docId == ownerDocId {
                         self.optLogs.append(errLog)
@@ -789,7 +873,7 @@ extension AppViewModel {
             do {
                 try Self.safeAtomicCopyFile(from: srcURL, to: dest)
                 self?.showToast(L10n.t("已保存至 \(dest.lastPathComponent)", "Saved to \(dest.lastPathComponent)"))
-                NSWorkspace.shared.activateFileViewerSelecting([dest])
+                self?.lastExportURL = dest
             } catch {
                 self?.showToast(L10n.t("保存失败：\(error.localizedDescription)", "Save failed: \(error.localizedDescription)"), kind: .error)
             }
@@ -807,6 +891,7 @@ extension AppViewModel {
     func runImageExtractDialog() {
         guard !extRunning else { return }
         guard let docId = docInfo?.docId, let entry = DocumentStore.shared.entry(for: docId) else { return }
+        guard canExport(entry, rewriting: false) else { return }
         let stagingDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("LeafClearPDF-extract", isDirectory: true)
             .appendingPathComponent(docId, isDirectory: true)
@@ -817,6 +902,7 @@ extension AppViewModel {
         let ownerDocId = docId
         let token = TaskCancelToken()
         let throttle = ProgressThrottle()
+        extOwner = docId
         extCancelToken = token
         extRunning = true
         extProgress = 0
@@ -835,6 +921,7 @@ extension AppViewModel {
                     progress: { cur, total, msg in
                         guard throttle.shouldEmit(done: cur, total: total) else { return }
                         DispatchQueue.main.async { [weak self] in
+                            guard self?.extCancelToken === token else { return }
                             self?.extProgress = total > 0 ? Double(cur) / Double(total) : 0
                             self?.extProgressMsg = msg
                         }
@@ -842,7 +929,14 @@ extension AppViewModel {
                 )
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
+                    guard self.extCancelToken === token else { return }
+                    self.extOwner = nil
+                    self.extCancelToken = nil
                     self.extRunning = false
+                    guard self.sessions.contains(where: { $0.id == ownerDocId }) else {
+                        try? FileManager.default.removeItem(at: stagingDir)
+                        return
+                    }
                     if self.docInfo?.docId == ownerDocId {
                         self.extResult = res
                         self.selectedExtractedPaths = []
@@ -851,14 +945,39 @@ extension AppViewModel {
                         self.sessions[idx].selectedExtractedPaths = []
                         self.sessions[idx].extThumbCache = [:]
                     }
-                    self.showToast(L10n.t("已扫描 \(res.totalExtracted) 张原图，请勾选后导出", "Found \(res.totalExtracted) images — select to export"))
+                    if res.wasCancelled {
+                        self.showToast(L10n.t("已停止，保留 \(res.totalExtracted) 张原图", "Stopped with \(res.totalExtracted) images"), kind: .warning)
+                    } else if res.failedCount > 0 {
+                        self.showToast(L10n.t("提取 \(res.totalExtracted) 张，失败 \(res.failedCount) 张", "Extracted \(res.totalExtracted), failed \(res.failedCount)"), kind: .warning)
+                    } else {
+                        self.showToast(L10n.t("已扫描 \(res.totalExtracted) 张原图，请勾选后导出", "Found \(res.totalExtracted) images — select to export"))
+                    }
                 }
             } catch {
                 DispatchQueue.main.async { [weak self] in
+                    guard self?.extCancelToken === token else { return }
+                    self?.extOwner = nil
+                    self?.extCancelToken = nil
                     self?.extRunning = false
+                    guard self?.sessions.contains(where: { $0.id == ownerDocId }) == true else {
+                        try? FileManager.default.removeItem(at: stagingDir)
+                        return
+                    }
                     self?.showToast(error.localizedDescription, kind: .warning)
                 }
             }
+        }
+    }
+
+    nonisolated static func newImageDirectory(_ desired: URL) throws -> URL {
+        var suffix = 1
+        while true {
+            let candidate = suffix == 1 ? desired : desired.deletingLastPathComponent()
+                .appendingPathComponent(desired.lastPathComponent + "_\(suffix)", isDirectory: true)
+            do {
+                try FileManager.default.createDirectory(at: candidate, withIntermediateDirectories: false)
+                return candidate
+            } catch CocoaError.fileWriteFileExists { suffix += 1 }
         }
     }
 
@@ -877,20 +996,20 @@ extension AppViewModel {
         let base = docInfo.map { Self.safeExportBaseName(from: URL(fileURLWithPath: $0.path)) } ?? "extracted"
 
         presentOpenPanel(panel) { [weak self] dir in
-            let outDir = dir.appendingPathComponent(L10n.t("\(base)_原图", "\(base)_images"), isDirectory: true)
+            let desired = dir.appendingPathComponent(L10n.t("\(base)_原图", "\(base)_images"), isDirectory: true)
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 do {
-                    try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+                    let outDir = try Self.newImageDirectory(desired)
                     var copied = 0
                     for p in paths {
                         let srcURL = URL(fileURLWithPath: p)
                         let dstURL = outDir.appendingPathComponent(srcURL.lastPathComponent)
-                        try Self.safeAtomicCopyFile(from: srcURL, to: dstURL)
+                        try FileManager.default.copyItem(at: srcURL, to: dstURL)
                         copied += 1
                     }
                     DispatchQueue.main.async { [weak self] in
                         self?.showToast(L10n.t("已导出 \(copied) 张原图至 \(outDir.lastPathComponent)", "Exported \(copied) images to \(outDir.lastPathComponent)"))
-                        NSWorkspace.shared.activateFileViewerSelecting([outDir])
+                        self?.lastExportURL = outDir
                     }
                 } catch {
                     DispatchQueue.main.async { [weak self] in
@@ -960,7 +1079,7 @@ extension AppViewModel {
                     }
                     DispatchQueue.main.async { [weak self] in
                         self?.showToast(L10n.t("已打包 \(paths.count) 张图片至 \(dest.lastPathComponent)", "Zipped \(paths.count) images to \(dest.lastPathComponent)"))
-                        NSWorkspace.shared.activateFileViewerSelecting([dest])
+                        self?.lastExportURL = dest
                     }
                 } catch {
                     DispatchQueue.main.async { [weak self] in
@@ -1011,6 +1130,7 @@ extension AppViewModel {
         presentSavePanel(panel) { [weak self] dest in
             do {
                 try Self.safeAtomicCopyFile(from: URL(fileURLWithPath: item.path), to: dest)
+                self?.lastExportURL = dest
                 self?.showToast(L10n.t("已保存 \(dest.lastPathComponent)", "Saved \(dest.lastPathComponent)"))
             } catch {
                 self?.showToast(L10n.t("保存失败：\(error.localizedDescription)", "Save failed: \(error.localizedDescription)"), kind: .error)

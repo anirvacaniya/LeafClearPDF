@@ -362,7 +362,7 @@ final class NativeMainWindowController: NSWindowController, NSWindowDelegate {
                 if Thread.isMainThread {
                     MainActor.assumeIsolated {
                         if self.viewModel.drawMode != .none {
-                            self.viewModel.drawMode = .none
+                            self.viewModel.finishDrawing()
                             handled = true
                         } else if self.viewModel.activeMode == .bookmarks && !self.viewModel.selectedBookmarkIDs.isEmpty {
                             self.viewModel.beginEditingSelectedBookmark()
@@ -407,8 +407,8 @@ final class NativeMainWindowController: NSWindowController, NSWindowDelegate {
                 }
                 if Thread.isMainThread {
                     let handled = MainActor.assumeIsolated { () -> Bool in
-                        if self.viewModel.activeMode == .scan && self.viewModel.activeOptions.crop != nil {
-                            self.viewModel.setCrop(nil)
+                        if self.viewModel.activeMode == .scan && self.viewModel.visibleCrop != nil {
+                            self.viewModel.stageCrop(nil)
                             return true
                         } else if self.viewModel.activeMode == .bookmarks && !self.viewModel.selectedBookmarkIDs.isEmpty {
                             self.viewModel.deleteSelectedBookmarks()
@@ -637,6 +637,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let parent = self.mainWindow?.window
         Task { @MainActor in ModelManagerWindowController.shared.show(relativeTo: parent) }
     }
+    @MainActor @objc private func revealExportAction(_ sender: Any?) { mainWindow?.viewModel.revealLastExport() }
     @objc private func openDocumentAction(_ sender: Any?) { mainWindow?.triggerOpenDialog() }
     @objc private func exportPrimaryAction(_ sender: Any?) { mainWindow?.triggerExportPrimary() }
     @objc private func exportOCRTextAction(_ sender: Any?) { mainWindow?.triggerExportOCRText() }
@@ -693,6 +694,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ocrTextItem.keyEquivalentModifierMask = [.command, .shift]
         ocrTextItem.target = self
         fileMenu.addItem(ocrTextItem)
+        let reveal = NSMenuItem(title: L10n.t("在访达中显示最近导出", "Show Last Export in Finder"), action: #selector(revealExportAction(_:)), keyEquivalent: "")
+        reveal.target = self
+        fileMenu.addItem(reveal)
 
         fileMenu.addItem(.separator())
         let closeItem = NSMenuItem(title: L10n.t("关闭标签 / 窗口", "Close Document / Window"), action: #selector(closeTabOrWindowAction(_:)), keyEquivalent: "w")

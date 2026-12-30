@@ -60,7 +60,7 @@ final class StructureOptimizeNSView: LeafFlippedView {
             height: 30,
             fontSize: LeafMetrics.fontCaption
         )
-        self.passThroughRow = LeafToggleRow(title: L10n.t("原生图片流无损直通", "Lossless Stream Pass-Through"), isOn: vm.optPassThrough, fontSize: LeafMetrics.fontBody) { _ in }
+        self.passThroughRow = LeafToggleRow(title: L10n.t("原生图片流直通", "Native Stream Pass-Through"), isOn: vm.optPassThrough, fontSize: LeafMetrics.fontBody) { _ in }
         self.dpiPopUp = LeafPopUpButton(
             options: [(L10n.t("保持原分辨率", "Native"), 0.0), ("300 DPI", 300.0), ("200 DPI", 200.0), ("150 DPI", 150.0)],
             selection: vm.optDpi,
@@ -131,7 +131,7 @@ final class StructureOptimizeNSView: LeafFlippedView {
 
         optsCard.addContentRow(codecBlock)
         optsCard.addContentRow(LeafDivider(axis: .horizontal))
-        passThroughRow.toolTip = L10n.t("直接复用 PDF 内嵌原图流，不重新采样", "Reuse embedded PDF image streams without resampling")
+        passThroughRow.toolTip = L10n.t("保留页面对象和原图，只重封适用的单色图。有损 JBIG2 可选降噪。", "Preserve page objects and recode eligible 1-bit images. Optional denoising for lossy JBIG2.")
         optsCard.addContentRow(passThroughRow)
         optsCard.addContentRow(dpiRow)
         optsCard.addContentRow(denoiseRow)
@@ -183,7 +183,7 @@ final class StructureOptimizeNSView: LeafFlippedView {
 
         let tile1 = makeStatTile(label: L10n.t("原始大小", "Original"), valueLabel: statOrigVal)
         let tile2 = makeStatTile(label: L10n.t("优化后", "Optimized"), valueLabel: statOutVal)
-        let tile3 = makeStatTile(label: L10n.t("节省空间", "Saved"), valueLabel: statSavedVal)
+        let tile3 = makeStatTile(label: L10n.t("体积变化", "Size change"), valueLabel: statSavedVal)
         let tile4 = makeStatTile(label: L10n.t("处理页数 · 耗时", "Pages · Time"), valueLabel: statPagesVal)
 
         let statsGrid = NSStackView(views: [tile1, tile2, tile3, tile4])
@@ -392,7 +392,7 @@ final class StructureOptimizeNSView: LeafFlippedView {
         passThroughRow.toggleSwitch.isOn = vm.optPassThrough
         dpiPopUp.selectedValue = vm.optDpi
         dpiPopUp.isEnabled = !vm.optPassThrough
-        denoiseRow.isHidden = vm.optPassThrough
+        denoiseRow.isHidden = vm.optPassThrough && vm.optCodec != "jbig2_lossy"
         denoiseRow.toggleSwitch.isOn = vm.optDenoise
         uniformWidthRow.toggleSwitch.isOn = vm.optUniformWidth
         keepBookmarksRow.toggleSwitch.isOn = vm.optKeepBookmarks
@@ -422,7 +422,12 @@ final class StructureOptimizeNSView: LeafFlippedView {
             if lastResultKey != key {
                 lastResultKey = key
                 resultTitleLabel.stringValue = res.wasPartial ? L10n.t("已暂存部分优化结果", "Partial result staged") : L10n.t("✓ 结构优化完成，请保存 PDF", "✓ Optimization complete — save PDF")
-                resultTitleLabel.textColor = LeafTheme.accent
+                if res.outputBytes > res.inputBytes && !res.wasPartial {
+                    resultTitleLabel.stringValue = L10n.t("结果大于原文件，建议保留原件", "Larger than original — keep the source")
+                    resultTitleLabel.textColor = LeafTheme.amberNSColor
+                } else {
+                    resultTitleLabel.textColor = LeafTheme.accent
+                }
                 statOrigVal.stringValue = formatByteCount(res.inputBytes)
                 statOutVal.stringValue = formatByteCount(res.outputBytes)
                 let sign = res.savedPercent >= 0 ? "−" : "+"
@@ -948,7 +953,7 @@ final class ImageExtractNSView: LeafFlippedView {
         let visiblePaths = Set(visibleItems.map(\.path))
         let selCount = vm.selectedExtractedPaths.count
         let allVisibleSelected = !visiblePaths.isEmpty && visiblePaths.isSubset(of: vm.selectedExtractedPaths)
-        let totalBytes = visibleItems.reduce(Int64(0)) { $0 + Int64($1.bytes) }
+        let totalBytes = res.items.filter { vm.selectedExtractedPaths.contains($0.path) }.reduce(Int64(0)) { $0 + Int64($1.bytes) }
 
         toggleSelectAllBtn.isEnabled = !visibleItems.isEmpty
         toggleSelectAllBtn.titleText = allVisibleSelected ? L10n.t("取消全选", "Deselect All") : L10n.t("全选", "Select All")

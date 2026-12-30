@@ -179,12 +179,13 @@ final class BookmarkEditorNSView: LeafFlippedView {
 
     private func wireActions() {
         textEditBtn.toolTip = L10n.t("文本书签编辑器（批量导入/导出与实时预览）", "Text bookmark editor (batch import/export with live preview)")
-        offsetApplyBtn.toolTip = L10n.t("对所有书签应用当前页码偏移量", "Apply page offset to bookmarks")
+        offsetApplyBtn.toolTip = L10n.t("偏移选中的书签，未选中时偏移全部", "Offset selected bookmarks, or all when none are selected")
         exportJsonBtn.toolTip = L10n.t("导出书签结构为 JSON 文件", "Export bookmarks as JSON")
         saveLosslessBtn.toolTip = L10n.t("将当前书签无损写入 PDF（不重新压缩页面）", "Write bookmarks into PDF losslessly")
 
         textEditBtn.onClick = { [weak self] in self?.showBookmarkTextSheet() }
 
+        offsetCapsule.onChange = { [weak self] value in self?.vm.bookmarkOffset = value }
         offsetCapsule.onApply = { [weak self] delta in
             guard let self else { return }
             if delta != 0 {
@@ -367,6 +368,7 @@ final class BookmarkEditorNSView: LeafFlippedView {
         }
 
         offsetLabel.alphaValue = (hasDoc && hasBms) ? 1.0 : 0.45
+        offsetCapsule.sync(document: vm.docInfo?.docId, value: vm.bookmarkOffset)
         offsetCapsule.isEnabled = hasDoc && hasBms
         offsetApplyBtn.isEnabled = hasDoc && hasBms
         exportJsonBtn.isEnabled = hasDoc && hasBms
@@ -442,7 +444,7 @@ final class BookmarkEditorNSView: LeafFlippedView {
                     let maxP = self.vm.docInfo?.pageCount ?? 9999
                     if let pos = self.vm.bookmarks.firstIndex(where: { $0.id == bm.id }) {
                         let cleaned = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let clampedPage = max(1, min(maxP, newPage))
+                        let clampedPage = newPage == bm.page ? bm.page : max(1, min(maxP, newPage))
                         let titleChanged = !cleaned.isEmpty && cleaned != self.vm.bookmarks[pos].title
                         let pageChanged = clampedPage != self.vm.bookmarks[pos].page
                         if titleChanged || pageChanged {
@@ -461,7 +463,7 @@ final class BookmarkEditorNSView: LeafFlippedView {
                 },
                 onJump: { [weak self] in
                     self?.commitActiveEditIfNeeded()
-                    self?.vm.goToPage(bm.page)
+                    if let vm = self?.vm { vm.goToPage(vm.displayPage(bm.page)) }
                     self?.vm.activeMode = .scan
                 },
                 onDragUpdated: { [weak self] winPt in
@@ -488,6 +490,18 @@ final class BookmarkEditorNSView: LeafFlippedView {
 // MARK: - Tactile Connected-Capsule Page Offset Stepper ([ − | 0 | + ])
 
 private final class LeafIntegratedOffsetStepper: NSView, NSTextFieldDelegate {
+    var onChange: ((Int) -> Void)?
+    private var document: String?
+    func sync(document: String?, value: Int) {
+        guard self.document != document || (valueField.currentEditor() == nil && currentValue != value) else { return }
+        self.document = document
+        currentValue = value
+        valueField.stringValue = value > 0 ? "+\(value)" : "\(value)"
+    }
+    func controlTextDidChange(_ obj: Notification) {
+        currentValue = Int(valueField.stringValue.trimmingCharacters(in: .whitespaces)) ?? 0
+        onChange?(currentValue)
+    }
     var onApply: ((Int) -> Void)?
     var isEnabled: Bool = true {
         didSet {
@@ -672,17 +686,18 @@ private final class LeafIntegratedOffsetStepper: NSView, NSTextFieldDelegate {
 
     private func setOffset(_ val: Int) {
         currentValue = val
+        onChange?(val)
         valueField.stringValue = val > 0 ? "+\(val)" : "\(val)"
     }
 
     private func decTapped() {
         let parsed = Int(valueField.stringValue.trimmingCharacters(in: .whitespaces)) ?? currentValue
-        setOffset(parsed - 1)
+        setOffset(parsed == Int.min ? parsed : parsed - 1)
     }
 
     private func incTapped() {
         let parsed = Int(valueField.stringValue.trimmingCharacters(in: .whitespaces)) ?? currentValue
-        setOffset(parsed + 1)
+        setOffset(parsed == Int.max ? parsed : parsed + 1)
     }
 
     func triggerApply() {
@@ -1140,7 +1155,7 @@ private final class BookmarkTextSheetWindow: NSWindow, NSDraggingDestination, NS
         contentView = root
 
         let headerHint = LeafTheme.makeLabel(
-            L10n.t("每行一条：行首 Tab（或 2 空格）决定层级，末尾 Tab 后跟页码；支持直接拖入 .txt 文件", "One per line: leading Tab (or 2 spaces) sets level, trailing Tab + page number; drop .txt files directly"),
+            L10n.t("每行一条，行首 Tab 决定层级，末尾 Tab 后跟页码。支持拖入 .txt 文件", "Use leading tabs for levels and a final tab before the page number. You can drop .txt files here."),
             size: LeafMetrics.fontCaption,
             color: LeafTheme.textSecondary
         )

@@ -193,7 +193,7 @@ final class StudioNSView: LeafFlippedView, NSPopoverDelegate {
 
         drawBannerIcon.translatesAutoresizingMaskIntoConstraints = false
         let doneBtn = LeafTactileButton(title: L10n.t("确定", "Done"), tone: .prominent, height: 24, horizontalPadding: 12) { [weak self] in
-            self?.vm.drawMode = .none
+            self?.vm.finishDrawing()
         }
         let row = NSStackView(views: [drawBannerIcon, drawBannerLabel, doneBtn])
         row.orientation = .horizontal
@@ -274,8 +274,7 @@ final class StudioNSView: LeafFlippedView, NSPopoverDelegate {
             }
         }
         canvasView.onCommitCrop = { [weak self] rect in
-            self?.vm.setCrop(rect)
-            self?.vm.drawMode = .none
+            self?.vm.stageCrop(rect)
         }
         canvasView.onAddRegion = { [weak self] rect in
             self?.vm.addProtectedRegion(rect)
@@ -381,11 +380,11 @@ final class StudioNSView: LeafFlippedView, NSPopoverDelegate {
             canvasView.selectedRegionIndex = nil
         }
         let imgChanged = (canvasView.cgImage !== vm.previewImage)
-        let cropChanged = (canvasView.cropRect != vm.activeOptions.crop)
+        let cropChanged = (canvasView.cropRect != vm.visibleCrop)
         let regChanged = (canvasView.protectedRegions != vm.activeOptions.protectedRegions)
         let modeChanged = (canvasView.drawMode != vm.drawMode)
         canvasView.cgImage = vm.previewImage
-        canvasView.cropRect = vm.activeOptions.crop
+        canvasView.cropRect = vm.visibleCrop
         canvasView.protectedRegions = vm.activeOptions.protectedRegions
         canvasView.drawMode = vm.drawMode
 
@@ -452,7 +451,7 @@ final class StudioNSView: LeafFlippedView, NSPopoverDelegate {
             ]
         }
 
-        if vm.showJumpPopover && (bottomJumpPopover?.isShown != true) && window != nil {
+        if vm.showJumpPopover && (bottomJumpPopover?.isShown != true) && window?.isVisible == true {
             showBottomJumpPopover()
         } else if !vm.showJumpPopover && (bottomJumpPopover?.isShown == true) {
             bottomJumpPopover?.close()

@@ -70,6 +70,11 @@ struct StudioSnapshot: Codable, Equatable {
     var defaultOptions: ScanExportOptions
     var pageOverrides: [Int: ScanExportOptions]
     var bookmarks: [BookmarkItem]
+    var pageOrder: [Int]
+    var currentPage: Int
+    var selection: Set<Int>
+    var pagesWithImages: Set<Int>
+    var hasBatchAnalyzed: Bool
 }
 
 struct DocumentSession: Identifiable {
@@ -93,6 +98,16 @@ struct DocumentSession: Identifiable {
     var extThumbCache: [String: NSImage]
     var selectedExtractedPaths: Set<String>
     var isIAMaskDetected: Bool
+    var pageOrder: [Int] = []
+    var applyRangeText = ""
+    var rangePreset: String?
+    var thumbFilter: ThumbFilter = .all
+    var zoomScale: CGFloat = 1
+    var panOffset: CGSize = .zero
+    var anchor = 1
+    var offset = 0
+    var bookmarkAnchor: Int?
+    var selectedBookmarks: Set<String> = []
 }
 
 @MainActor
@@ -119,6 +134,24 @@ final class AppViewModel: ObservableObject {
     @Published var currentPage: Int = 1
     @Published var selectedPages: Set<Int> = [1]
     var lastClickedThumbPage: Int = 1
+    // Scan controls use display positions. Bookmarks and PDF resources use source pages.
+    @Published var pageOrder: [Int] = []
+    private var analysisTicket = 0
+    func sourcePage(_ position: Int) -> Int {
+        position > 0 && position <= pageOrder.count ? pageOrder[position - 1] : position
+    }
+    func displayPage(_ source: Int) -> Int {
+        pageOrder.firstIndex(of: source).map { $0 + 1 } ?? source
+    }
+    func sourceRange(_ text: String) -> String {
+        guard !pageOrder.isEmpty else { return text }
+        return ScanPipeline.parsePageRange(text, totalPages: pageOrder.count).map { String(sourcePage($0)) }.joined(separator: ",")
+    }
+    func sourceOverrides() -> [Int: ScanExportOptions] {
+        var mapped = Dictionary(uniqueKeysWithValues: pageOverrides.map { (sourcePage($0.key),$0.value) })
+        mapped[sourcePage(currentPage)] = activeOptions
+        return mapped
+    }
 
     // Thumbnail image-filter & batch pre-scan
     @Published var thumbFilter: ThumbFilter = .all
@@ -142,7 +175,20 @@ final class AppViewModel: ObservableObject {
     @Published var previewImage: CGImage? = nil
     @Published var isRenderingPreview: Bool = false
     @Published var compareOriginal: Bool = false
-    @Published var drawMode: StageDrawMode = .none
+    @Published var drawMode: StageDrawMode = .none {
+        didSet {
+            if oldValue != drawMode { cropDraft = drawMode == .crop ? activeOptions.crop : nil }
+        }
+    }
+    @Published var cropDraft: NormalizedRect?
+    var visibleCrop: NormalizedRect? { drawMode == .crop ? cropDraft : activeOptions.crop }
+    func finishDrawing() {
+        if drawMode == .crop, cropDraft != activeOptions.crop { setCrop(cropDraft) }
+        drawMode = .none
+    }
+    func stageCrop(_ rect: NormalizedRect?) {
+        if drawMode == .crop { cropDraft = rect } else { setCrop(rect) }
+    }
     @Published var zoomScale: CGFloat = 1.0
     @Published var panOffset: CGSize = .zero
     @Published var detectedAngleText: String = ""
@@ -150,6 +196,30 @@ final class AppViewModel: ObservableObject {
     var currentPageExpectedUpscale: Double = 1.0
     @Published var thumbnails: [Int: CGImage] = [:]
     var thumbInFlight: Set<Int> = []
+    var lastExportURL: URL?
+    var studioOwner: String?
+    var optOwner: String?
+    var extOwner: String?
+
+    func revealLastExport() {
+        guard let url = lastExportURL, FileManager.default.fileExists(atPath: url.path) else {
+            showToast(L10n.t("找不到最近导出的文件", "No recent export found"), kind: .info)
+            return
+        }
+        revealInFinder(url.path)
+    }
+
+    private func invalidatePreview() {
+        renderTicket &+= 1
+        ticketLock.lock()
+        latestRenderTicket = renderTicket
+        ticketLock.unlock()
+        isRenderingPreview = false
+        previewImage = nil
+        previewSource = nil
+    }
+
+    private var previewSource: Int?
     var renderTicket: Int = 0
 
     // Undo / Redo
@@ -168,6 +238,7 @@ final class AppViewModel: ObservableObject {
     @Published var showJumpPopover: Bool = false
     @Published var jumpText: String = ""
     var bookmarkClipboard: [BookmarkItem] = []
+    var bookmarkClipboardSource: String?
     var lastClickedBookmarkIdx: Int? = nil
 
     // Studio Export Task
@@ -308,6 +379,16 @@ final class AppViewModel: ObservableObject {
 
     private func saveActiveSessionState() {
         guard let sid = activeSessionID, let idx = sessions.firstIndex(where: { $0.id == sid }) else { return }
+        sessions[idx].pageOrder = pageOrder
+        sessions[idx].applyRangeText = applyRangeText
+        sessions[idx].rangePreset = activeRangePreset
+        sessions[idx].thumbFilter = thumbFilter
+        sessions[idx].zoomScale = zoomScale
+        sessions[idx].panOffset = panOffset
+        sessions[idx].anchor = lastClickedThumbPage
+        sessions[idx].offset = bookmarkOffset
+        sessions[idx].bookmarkAnchor = lastClickedBookmarkIdx
+        sessions[idx].selectedBookmarks = selectedBookmarkIDs
         sessions[idx].currentPage = currentPage
         sessions[idx].selectedPages = selectedPages
         sessions[idx].defaultOptions = defaultOptions
@@ -329,22 +410,26 @@ final class AppViewModel: ObservableObject {
     }
 
     private func loadSessionState(_ session: DocumentSession) {
+        analysisTicket &+= 1
+        pageOrder = session.pageOrder.isEmpty ? Array(1...session.info.pageCount) : session.pageOrder
         activeSessionID = session.id
         docInfo = session.info
         currentPage = session.currentPage
         selectedPages = session.selectedPages
-        lastClickedThumbPage = session.currentPage
+        lastClickedThumbPage = session.anchor
+        bookmarkOffset = session.offset
+        lastClickedBookmarkIdx = session.bookmarkAnchor
         defaultOptions = session.defaultOptions
         pageOverrides = session.pageOverrides
         optionsRevision &+= 1
         activeOptions = effectiveOptions(for: session.currentPage)
         bookmarks = session.bookmarks
-        selectedBookmarkIDs = []
+        selectedBookmarkIDs = session.selectedBookmarks
         editingBookmarkID = nil
         pagesWithImages = session.pagesWithImages
         hasBatchAnalyzed = session.hasBatchAnalyzed
         showFilterBar = session.showFilterBar
-        thumbFilter = .all
+        thumbFilter = session.thumbFilter
         thumbnails = session.thumbnails
         thumbInFlight = []
         undoStack = session.undoStack
@@ -357,12 +442,12 @@ final class AppViewModel: ObservableObject {
         extThumbInFlight = []
         selectedExtractedPaths = session.selectedExtractedPaths
         isIAMaskDetected = session.isIAMaskDetected
-        applyRangeText = ""
-        activeRangePreset = nil
+        applyRangeText = session.applyRangeText
+        activeRangePreset = session.rangePreset
         compareOriginal = false
         previewImage = nil
-        zoomScale = 1.0
-        panOffset = .zero
+        zoomScale = session.zoomScale
+        panOffset = session.panOffset
         drawMode = .none
         detectedAngleText = ""
         updateCurrentPageNativeDim()
@@ -395,18 +480,23 @@ final class AppViewModel: ObservableObject {
             isBatchAnalyzing = false
             batchAnalyzeProgress = 0
         }
+        if studioOwner == sessionID { studioCancelToken?.cancel() }
+        if optOwner == sessionID { optCancelToken?.cancel() }
+        if extOwner == sessionID { extCancelToken?.cancel() }
         DocumentStore.shared.close(docId: removed.info.docId)
         let tmpBase = FileManager.default.temporaryDirectory
         let extractStagingDir = tmpBase
             .appendingPathComponent("LeafClearPDF-extract", isDirectory: true)
             .appendingPathComponent(removed.info.docId, isDirectory: true)
-        try? FileManager.default.removeItem(at: extractStagingDir)
+        if extOwner != sessionID { try? FileManager.default.removeItem(at: extractStagingDir) }
         let optStagingDir = tmpBase
             .appendingPathComponent("LeafClearPDF-opt", isDirectory: true)
             .appendingPathComponent(removed.info.docId, isDirectory: true)
-        try? FileManager.default.removeItem(at: optStagingDir)
+        if optOwner != sessionID { try? FileManager.default.removeItem(at: optStagingDir) }
 
         if activeSessionID == sessionID {
+            invalidatePreview()
+            analysisTicket &+= 1
             if let next = sessions.indices.contains(idx) ? sessions[idx] : sessions.last {
                 loadSessionState(next)
             } else {
@@ -419,6 +509,7 @@ final class AppViewModel: ObservableObject {
 
                 activeSessionID = nil
                 docInfo = nil
+                pageOrder = []
                 currentPage = 1
                 selectedPages = [1]
                 lastClickedThumbPage = 1
@@ -474,7 +565,19 @@ final class AppViewModel: ObservableObject {
         }
     }
 
-    func openPDF(url: URL) {
+    static var signedWarning: String {
+        L10n.t("检测到数字签名，重新写入会使签名失效。请使用未签名副本编辑。", "Signed PDF. Rewriting invalidates signatures. Edit an unsigned copy.")
+    }
+    static var encryptedWarning: String {
+        L10n.t("加密 PDF 仅供预览，导出请使用已获授权的未加密副本。", "Encrypted PDF is preview only. Use an authorized unencrypted copy to export.")
+    }
+    func canExport(_ entry: DocumentStore.Entry, rewriting: Bool = true) -> Bool {
+        if entry.cgDoc.isEncrypted { showToast(Self.encryptedWarning, kind: .warning); return false }
+        if rewriting && entry.hasSignature { showToast(Self.signedWarning, kind: .warning); return false }
+        return true
+    }
+
+    func openPDF(url: URL, password: String? = nil) {
         let ext = url.pathExtension.lowercased()
         if ext == "json" {
             importConfigFromURL(url)
@@ -495,7 +598,7 @@ final class AppViewModel: ObservableObject {
         saveActiveSessionState()
 
         do {
-            let info = try DocumentStore.shared.open(url: url)
+            let info = try DocumentStore.shared.open(url: url, password: password)
             let bms = DocumentStore.shared.bookmarks(for: info.docId)
             // Original first-page rule (1:1 parity with v35.html):
             // Page 1 (cover) defaults to 原色 ("orig") + 智能色阶 (autoLevel = 1);
@@ -531,8 +634,11 @@ final class AppViewModel: ObservableObject {
             )
             sessions.append(session)
             loadSessionState(session)
-            showToast(L10n.t("已打开 \(info.name)（\(info.pageCount) 页）", "Opened \(info.name) (\(info.pageCount) pages)"))
-
+            if let entry = DocumentStore.shared.entry(for: info.docId), entry.cgDoc.isEncrypted || entry.hasSignature {
+                showToast(entry.hasSignature ? Self.signedWarning : Self.encryptedWarning, kind: .warning)
+            } else {
+                showToast(L10n.t("已打开 \(info.name)（\(info.pageCount) 页）", "Opened \(info.name) (\(info.pageCount) pages)"))
+            }
             let probedDocId = info.docId
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 let hasIA = DocumentStore.shared.detectIAMaskDocument(docId: probedDocId)
@@ -581,6 +687,22 @@ final class AppViewModel: ObservableObject {
                 }
             }
         } catch {
+            if case DocumentStore.OpenError.passwordRequired = error, password == nil,
+               let parent = NSApp?.keyWindow, parent.isVisible {
+                let alert = NSAlert()
+                alert.messageText = L10n.t("输入 PDF 密码", "Enter PDF password")
+                alert.informativeText = url.lastPathComponent
+                let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+                alert.accessoryView = field
+                alert.addButton(withTitle: L10n.t("打开", "Open"))
+                alert.addButton(withTitle: L10n.t("取消", "Cancel"))
+                alert.window.initialFirstResponder = field
+                alert.beginSheetModal(for: parent) { [weak self] response in
+                    defer { field.stringValue = "" }
+                    if response == .alertFirstButtonReturn { self?.openPDF(url: url, password: field.stringValue) }
+                }
+                return
+            }
             showToast(L10n.t("打开失败：\(error.localizedDescription)", "Failed to open: \(error.localizedDescription)"), kind: .error)
         }
     }
@@ -622,12 +744,14 @@ final class AppViewModel: ObservableObject {
 
     // MARK: - Snapshots & Undo / Redo
 
+    private var snapshot: StudioSnapshot {
+        StudioSnapshot(defaultOptions: defaultOptions, pageOverrides: pageOverrides, bookmarks: bookmarks,
+                       pageOrder: pageOrder, currentPage: currentPage, selection: selectedPages,
+                       pagesWithImages: pagesWithImages, hasBatchAnalyzed: hasBatchAnalyzed)
+    }
+
     func pushUndoSnapshot() {
-        let snap = StudioSnapshot(
-            defaultOptions: defaultOptions,
-            pageOverrides: pageOverrides,
-            bookmarks: bookmarks
-        )
+        let snap = snapshot
         if undoStack.last == snap { return }
         undoStack.append(snap)
         if undoStack.count > 40 { undoStack.removeFirst() }
@@ -636,7 +760,7 @@ final class AppViewModel: ObservableObject {
 
     func undo() {
         guard let prev = undoStack.popLast() else { return }
-        let current = StudioSnapshot(defaultOptions: defaultOptions, pageOverrides: pageOverrides, bookmarks: bookmarks)
+        let current = snapshot
         redoStack.append(current)
         restoreSnapshot(prev)
         showToast(L10n.t("已撤销", "Undone"))
@@ -644,13 +768,23 @@ final class AppViewModel: ObservableObject {
 
     func redo() {
         guard let next = redoStack.popLast() else { return }
-        let current = StudioSnapshot(defaultOptions: defaultOptions, pageOverrides: pageOverrides, bookmarks: bookmarks)
+        let current = snapshot
         undoStack.append(current)
         restoreSnapshot(next)
         showToast(L10n.t("已重做", "Redone"))
     }
 
     private func restoreSnapshot(_ snap: StudioSnapshot) {
+        analysisTicket &+= 1
+        drawMode = .none
+        if pageOrder != snap.pageOrder {
+            setPageOrder(snap.pageOrder)
+            currentPage = snap.currentPage
+            selectedPages = snap.selection
+            lastClickedThumbPage = currentPage
+        }
+        hasBatchAnalyzed = snap.hasBatchAnalyzed
+        pagesWithImages = snap.pagesWithImages
         defaultOptions = snap.defaultOptions
         pageOverrides = snap.pageOverrides
         optionsRevision &+= 1
@@ -707,6 +841,11 @@ final class AppViewModel: ObservableObject {
     }
 
     func setLayoutDetectionEngine(useAI: Bool, triggerAnalyze: Bool = true) {
+        if defaultOptions.aiLayoutDetect != useAI {
+            analysisTicket &+= 1
+            for p in pageOverrides.keys where pageOverrides[p]?.mixedMode == "auto" { pageOverrides[p]?.protectedRegions = [] }
+            if activeOptions.mixedMode == "auto" { activeOptions.protectedRegions = [] }
+        }
         defaultOptions.aiLayoutDetect = useAI
         activeOptions.aiLayoutDetect = useAI
         for k in pageOverrides.keys {
@@ -715,6 +854,18 @@ final class AppViewModel: ObservableObject {
         optionsRevision &+= 1
         if triggerAnalyze && docInfo != nil && activeOptions.mode == "mono" && activeOptions.mixedLayout && activeOptions.mixedMode == "auto" {
             analyzeCurrentPage()
+        }
+    }
+
+    private var editTargets: Set<Int> {
+        selectedPages.contains(currentPage) ? selectedPages : [currentPage]
+    }
+
+    func commitSlider<T>(_ key: WritableKeyPath<ScanExportOptions,T>) {
+        let value = activeOptions[keyPath: key]
+        updateActiveOptions { options in
+            if (key as AnyKeyPath) == \ScanExportOptions.smoothRadius && options.mode == "mono" && !options.mixedLayout { return }
+            options[keyPath: key] = value
         }
     }
 
@@ -727,15 +878,68 @@ final class AppViewModel: ObservableObject {
         refreshPreview()
     }
 
-    func updateActiveOptions(_ mutate: (inout ScanExportOptions) -> Void, recordUndo: Bool = true) {
+    private func updateLocalOptions(recordUndo: Bool = true, _ mutate: (inout ScanExportOptions) -> Void) {
+        updateActiveOptions(mutate, recordUndo: recordUndo, local: true)
+    }
+
+    func updateActiveOptions(_ mutate: (inout ScanExportOptions) -> Void, recordUndo: Bool = true, local: Bool = false) {
         if recordUndo { pushUndoSnapshot() }
+        if !local {
+            for p in editTargets where p != currentPage {
+                var options = effectiveOptions(for: p)
+                mutate(&options)
+                pageOverrides[p] = options
+            }
+        }
+        let before = activeOptions
         mutate(&activeOptions)
-        pageOverrides[currentPage] = activeOptions
-        syncGlobalExportSettings(from: activeOptions)
-        optionsRevision &+= 1
+        if before.mixedLayout != activeOptions.mixedLayout || before.mixedMode != activeOptions.mixedMode ||
+           before.protectedRegions != activeOptions.protectedRegions { analysisTicket &+= 1 }
+        commitActiveOptionsChange(recordUndo: false)
         syncApplyRangePresetFromText()
+    }
+
+    func setPageOrder(_ order: [Int]) {
+        analysisTicket &+= 1
+        pageOrder = order
+        thumbnails = [:]
+        thumbInFlight = []
+        pagesWithImages = []
+        hasBatchAnalyzed = false
+        drawMode = .none
+        optionsRevision &+= 1
+    }
+
+    func moveSelectedPagesToEnd() {
+        guard !pageOrder.isEmpty else { return }
+        let targets = editTargets
+        let moved = targets.sorted()
+        let positions = (1...pageOrder.count).filter { !targets.contains($0) } + moved
+        guard positions.count == pageOrder.count, positions != Array(1...positions.count) else { return }
+        pushUndoSnapshot()
+        let old = pageOverrides, images = pagesWithImages, scanned = hasBatchAnalyzed
+        setPageOrder(positions.map(sourcePage))
+        pageOverrides = [:]
+        for (index,p) in positions.enumerated() {
+            pageOverrides[index+1] = old[p]
+            if images.contains(p) { pagesWithImages.insert(index+1) }
+        }
+        hasBatchAnalyzed = scanned
+        currentPage = positions.count - moved.count + 1
+        selectedPages = Set(currentPage...positions.count)
+        lastClickedThumbPage = currentPage
+        activeOptions = effectiveOptions(for: currentPage)
+        fillSelectionRanges()
         updateCurrentPageNativeDim()
         refreshPreview()
+        updateAutoRotateAngleIfNeeded()
+    }
+
+    private func fillSelectionRanges() {
+        let range = Self.compactPageRange(Array(selectedPages))
+        applyRangeText = range
+        syncApplyRangePresetFromText()
+        updateExportSetting { $0.pageRange = range }
     }
 
     /// Updates document-global export settings (#4 card) without writing to per-page overrides or triggering preview re-render.
@@ -772,7 +976,7 @@ final class AppViewModel: ObservableObject {
         pushUndoSnapshot()
         var appliedUpscale: Double = 1.0
         for p in monoTargets {
-            guard let cgPage = entry.cgDoc.page(at: p) else { continue }
+            guard let cgPage = entry.cgDoc.page(at: sourcePage(p)) else { continue }
             let (visW, visH) = ScanPipeline.visiblePageSize(cgPage: cgPage)
             let bs = ScanPipeline.nativeScaleForPage(cgPage: cgPage)
             let sh = Double(min(visW, visH) * bs)
@@ -832,7 +1036,7 @@ final class AppViewModel: ObservableObject {
     func updateCurrentPageNativeDim() {
         guard let docId = docInfo?.docId,
               let entry = DocumentStore.shared.entry(for: docId),
-              let cgPage = entry.cgDoc.page(at: currentPage) else {
+              let cgPage = entry.cgDoc.page(at: sourcePage(currentPage)) else {
             currentPageNativeDimText = ""
             currentPageExpectedUpscale = 1.0
             return
@@ -850,8 +1054,9 @@ final class AppViewModel: ObservableObject {
         let rs = ScanPipeline.renderScale(visW: visW, visH: visH, baseScale: baseScale, upscale: upFactor, isPreview: false, minUpscale: isIAColorScale ? 0.1 : 1.0)
         let fullW = rs.width
         let fullH = rs.height
-        let outW = activeOptions.crop.map { max(8, Int((Double(fullW) * $0.w).rounded())) } ?? fullW
-        let outH = activeOptions.crop.map { max(8, Int((Double(fullH) * $0.h).rounded())) } ?? fullH
+        let cropped = activeOptions.crop.map { ScanPipeline.cropBounds(w: fullW, h: fullH, rect: $0) }
+        let outW = cropped?.width ?? fullW
+        let outH = cropped?.height ?? fullH
         let effDPI = Int((rs.scale * 72.0).rounded())
         let multSuffix = abs(upFactor - 1.0) > 0.01 ? String(format: " (%.1f×)", upFactor) : ""
         currentPageNativeDimText = L10n.t("输出 \(outW)×\(outH) · \(effDPI) DPI\(multSuffix)", "\(outW)×\(outH) · \(effDPI) DPI\(multSuffix)")
@@ -861,6 +1066,8 @@ final class AppViewModel: ObservableObject {
         guard let info = docInfo else { return }
         let clamped = max(1, min(info.pageCount, page))
         guard clamped != currentPage || previewImage == nil else { return }
+        drawMode = .none
+        analysisTicket &+= 1
         currentPage = clamped
         selectedPages = [clamped]
         lastClickedThumbPage = clamped
@@ -879,23 +1086,26 @@ final class AppViewModel: ObservableObject {
     func handleThumbClick(page: Int, shift: Bool, command: Bool) {
         guard let info = docInfo else { return }
         let clamped = max(1, min(info.pageCount, page))
+        drawMode = .none
+        analysisTicket &+= 1
+        var next = clamped
         if shift {
-            let lo = min(lastClickedThumbPage, clamped)
-            let hi = max(lastClickedThumbPage, clamped)
-            for p in lo...hi { selectedPages.insert(p) }
+            let span = min(lastClickedThumbPage, clamped)...max(lastClickedThumbPage, clamped)
+            selectedPages = Set(filteredThumbnailPages.filter(span.contains))
+            selectedPages.insert(clamped)
         } else if command {
             if selectedPages.contains(clamped) && selectedPages.count > 1 {
                 selectedPages.remove(clamped)
-            } else {
-                selectedPages.insert(clamped)
-            }
+                next = currentPage == clamped ? (selectedPages.max() ?? currentPage) : currentPage
+            } else { selectedPages.insert(clamped) }
             lastClickedThumbPage = clamped
         } else {
             selectedPages = [clamped]
             lastClickedThumbPage = clamped
         }
-        currentPage = clamped
-        activeOptions = effectiveOptions(for: clamped)
+        currentPage = next
+        activeOptions = effectiveOptions(for: next)
+        if selectedPages.count > 1 || command || shift { fillSelectionRanges() }
         detectedAngleText = ""
         updateCurrentPageNativeDim()
         refreshPreview()
@@ -905,21 +1115,25 @@ final class AppViewModel: ObservableObject {
     func selectAllPages() {
         let pages = filteredThumbnailPages
         guard !pages.isEmpty else { return }
+        if !pages.contains(currentPage), let first = pages.first { goToPage(first) }
         selectedPages = Set(pages)
+        fillSelectionRanges()
         showToast(L10n.t("已全选 \(pages.count) 页", "Selected all \(pages.count) pages"))
     }
 
     func requestThumbnail(for page: Int) {
         guard let docId = docInfo?.docId else { return }
         if thumbnails[page] != nil || thumbInFlight.contains(page) { return }
+        let source = sourcePage(page)
         thumbInFlight.insert(page)
         let opts = ScanExportOptions()
         thumbOperationQueue.addOperation { [weak self] in
             let img = autoreleasepool {
-                DocumentStore.shared.renderCGImage(docId: docId, page: page, dpi: 36, options: opts, compareOriginal: true)
+                DocumentStore.shared.renderCGImage(docId: docId, page: source, dpi: 36, options: opts, compareOriginal: true)
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.docInfo?.docId == docId else { return }
+                guard self.sourcePage(page) == source else { return }
                 self.thumbInFlight.remove(page)
                 if let img { self.thumbnails[page] = img }
             }
@@ -928,17 +1142,21 @@ final class AppViewModel: ObservableObject {
 
     func refreshPreview() {
         guard let docId = docInfo?.docId else {
-            previewImage = nil
+            invalidatePreview()
             return
         }
-        renderTicket += 1
+        renderTicket &+= 1
         let ticket = renderTicket
         ticketLock.lock()
         latestRenderTicket = ticket
         ticketLock.unlock()
-        let page = currentPage
+        let page = sourcePage(currentPage)
         let opts = activeOptions
         let compare = compareOriginal
+        if previewSource != page {
+            previewImage = nil
+            previewSource = page
+        }
         isRenderingPreview = true
 
         renderQueue.async { [weak self] in
@@ -952,9 +1170,13 @@ final class AppViewModel: ObservableObject {
                 DocumentStore.shared.renderCGImage(docId: docId, page: page, dpi: 0, options: opts, compareOriginal: compare)
             }
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.renderTicket == ticket else { return }
+                guard let self, self.renderTicket == ticket, self.docInfo?.docId == docId,
+                      self.sourcePage(self.currentPage) == page else { return }
                 self.isRenderingPreview = false
-                if let img { self.previewImage = img }
+                self.previewImage = img
+                if img == nil {
+                    self.showToast(L10n.t("页面预览失败，请重试", "Page preview failed. Please retry."), kind: .error)
+                }
             }
         }
     }
@@ -972,15 +1194,16 @@ final class AppViewModel: ObservableObject {
     }
 
     func setCrop(_ rect: NormalizedRect?) {
-        updateActiveOptions { $0.crop = rect }
+        updateLocalOptions { $0.crop = rect }
         if rect == nil {
             showToast(L10n.t("已清除当前页裁切框", "Cleared page crop"))
         }
     }
 
     func addProtectedRegion(_ rect: NormalizedRect) {
-        updateActiveOptions {
+        updateLocalOptions {
             $0.mixedLayout = true
+            $0.mixedMode = "manual"
             $0.protectedRegions.append(rect)
         }
         pagesWithImages.insert(currentPage)
@@ -989,12 +1212,12 @@ final class AppViewModel: ObservableObject {
 
     func updateProtectedRegion(at index: Int, rect: NormalizedRect) {
         guard activeOptions.protectedRegions.indices.contains(index) else { return }
-        updateActiveOptions { $0.protectedRegions[index] = rect }
+        updateLocalOptions { $0.mixedMode = "manual"; $0.protectedRegions[index] = rect }
     }
 
     func removeProtectedRegion(at index: Int) {
         guard activeOptions.protectedRegions.indices.contains(index) else { return }
-        updateActiveOptions { $0.protectedRegions.remove(at: index) }
+        updateLocalOptions { $0.mixedMode = "manual"; $0.protectedRegions.remove(at: index) }
         if activeOptions.protectedRegions.isEmpty {
             pagesWithImages.remove(currentPage)
         }
@@ -1003,14 +1226,19 @@ final class AppViewModel: ObservableObject {
 
     func analyzeCurrentPage() {
         guard let docId = docInfo?.docId else { return }
+        analysisTicket &+= 1
+        let ticket = analysisTicket
         let page = currentPage
+        let source = sourcePage(page)
         let useANE = activeOptions.aiLayoutDetect
         let detectSkew = activeOptions.autoRotate
         showToast(useANE ? L10n.t("正在使用 ANE 智能检测第 \(page) 页图文区域…", "Detecting layout on page \(page) with ANE…") : L10n.t("正在检测第 \(page) 页图文区域…", "Detecting layout on page \(page)…"))
         renderQueue.async { [weak self] in
-            let res = DocumentStore.shared.analyzePage(docId: docId, page: page, useANE: useANE, includeSkew: detectSkew)
+            let res = DocumentStore.shared.analyzePage(docId: docId, page: source, useANE: useANE, includeSkew: detectSkew)
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.docInfo?.docId == docId, self.currentPage == page else { return }
+                guard let self, self.docInfo?.docId == docId, self.currentPage == page,
+                      self.analysisTicket == ticket, self.activeOptions.mixedLayout,
+                      self.activeOptions.mixedMode == "auto", self.activeOptions.aiLayoutDetect == useANE else { return }
                 guard let res else {
                     self.showToast(L10n.t("分析失败", "Analysis failed"), kind: .error)
                     return
@@ -1018,16 +1246,13 @@ final class AppViewModel: ObservableObject {
                 if self.activeOptions.autoRotate {
                     self.detectedAngleText = String(format: "%.2f°", res.detectedAngle)
                 }
-                let newRegions = res.regions.map { NormalizedRect(x: $0.x, y: $0.y, w: $0.w, h: $0.h) }
+                let newRegions = res.regions.map { NormalizedRect(x: $0.x, y: $0.y, w: $0.w, h: $0.h, points: $0.points) }
                 if newRegions.isEmpty {
                     self.pagesWithImages.remove(page)
                 } else {
                     self.pagesWithImages.insert(page)
                 }
-                self.updateActiveOptions { opts in
-                    if !newRegions.isEmpty {
-                        opts.mixedLayout = true
-                    }
+                self.updateLocalOptions(recordUndo: false) { opts in
                     opts.protectedRegions = newRegions
                 }
                 if newRegions.isEmpty {
@@ -1046,11 +1271,11 @@ final class AppViewModel: ObservableObject {
             detectedAngleText = ""
             return
         }
-        let page = currentPage
+        let page = sourcePage(currentPage)
         renderQueue.async { [weak self] in
             let angle = DocumentStore.shared.estimateSkewAngle(docId: docId, page: page)
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.docInfo?.docId == docId, self.currentPage == page, self.activeOptions.autoRotate else { return }
+                guard let self, self.docInfo?.docId == docId, self.sourcePage(self.currentPage) == page, self.activeOptions.autoRotate else { return }
                 if let angle {
                     self.detectedAngleText = String(format: "%.2f°", angle)
                 }
@@ -1077,8 +1302,9 @@ final class AppViewModel: ObservableObject {
         showToast(L10n.t("正在全书批量检测插图页（共 \(total) 页）…", "Scanning \(total) pages for illustrations…"))
 
         let useANE = activeOptions.aiLayoutDetect
+        let initialOptions = pageOverrides, initialDefault = defaultOptions, initialOrder = pageOrder
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let found = DocumentStore.shared.detectPagesWithImages(docId: docId, useANE: useANE, cancelToken: token) { done, tot in
+            let bySource = DocumentStore.shared.detectPagesWithImages(docId: docId, useANE: useANE, cancelToken: token) { done, tot in
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.batchAnalyzeToken === token else { return }
                     self.batchAnalyzeProgress = tot > 0 ? Double(done) / Double(tot) : 0
@@ -1086,20 +1312,26 @@ final class AppViewModel: ObservableObject {
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                if self.batchAnalyzeToken === token {
-                    self.batchAnalyzeToken = nil
-                    self.batchAnalyzeDocId = nil
-                    self.isBatchAnalyzing = false
-                    self.batchAnalyzeProgress = 0
-                }
+                guard self.batchAnalyzeToken === token else { return }
+                self.batchAnalyzeToken = nil
+                self.batchAnalyzeDocId = nil
+                self.isBatchAnalyzing = false
+                self.batchAnalyzeProgress = 0
                 guard !token.isCancelled else { return }
-
+                let found = Dictionary(uniqueKeysWithValues: initialOrder.enumerated().compactMap { index, source in
+                    bySource[source].map { (index + 1, $0) }
+                })
                 if self.docInfo?.docId == docId {
+                    guard self.pageOrder == initialOrder, self.defaultOptions.aiLayoutDetect == useANE else { return }
                     self.pushUndoSnapshot()
                     self.pagesWithImages = Set(found.keys)
                     self.hasBatchAnalyzed = true
                     self.showFilterBar = true
                     for p in 1...total {
+                        let original = initialOptions[p] ?? initialDefault
+                        let current = self.pageOverrides[p] ?? self.defaultOptions
+                        guard current.mixedLayout == original.mixedLayout, current.mixedMode == original.mixedMode,
+                              current.protectedRegions == original.protectedRegions else { continue }
                         if let regions = found[p], !regions.isEmpty {
                             var dst = self.pageOverrides[p] ?? self.defaultOptions
                             if dst.mixedMode != "manual" {
@@ -1117,11 +1349,16 @@ final class AppViewModel: ObservableObject {
                     self.refreshPreview()
                     self.showToast(L10n.t("全书预检完成：发现 \(found.count) 页含插图（共 \(total) 页）", "Scan complete: \(found.count) of \(total) pages contain illustrations"))
                 } else if let idx = self.sessions.firstIndex(where: { $0.info.docId == docId }) {
+                    guard self.sessions[idx].pageOrder == initialOrder, self.sessions[idx].defaultOptions.aiLayoutDetect == useANE else { return }
                     self.sessions[idx].pagesWithImages = Set(found.keys)
                     self.sessions[idx].hasBatchAnalyzed = true
                     self.sessions[idx].showFilterBar = true
                     let defOpts = self.sessions[idx].defaultOptions
                     for p in 1...total {
+                        let original = initialOptions[p] ?? initialDefault
+                        let current = self.sessions[idx].pageOverrides[p] ?? self.sessions[idx].defaultOptions
+                        guard current.mixedLayout == original.mixedLayout, current.mixedMode == original.mixedMode,
+                              current.protectedRegions == original.protectedRegions else { continue }
                         if let regions = found[p], !regions.isEmpty {
                             var dst = self.sessions[idx].pageOverrides[p] ?? defOpts
                             if dst.mixedMode != "manual" {

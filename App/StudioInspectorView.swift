@@ -147,7 +147,17 @@ final class StudioInspectorNSView: LeafFlippedView {
             if v != "mono" && self.vm.drawMode == .manualRegion {
                 self.vm.drawMode = .none
             }
-            self.vm.updateActiveOptions { $0.mode = v }
+            self.vm.updateActiveOptions { options in
+                let wasMono = options.iaMaskMode && options.mode == "mono"
+                options.mode = v
+                if options.iaMaskMode && v == "mono" {
+                    if !wasMono { options.savedAutoLevel = options.autoLevel }
+                    options.autoLevel = 0
+                } else {
+                    options.autoLevel = wasMono ? (options.savedAutoLevel ?? 1) : 1
+                    options.savedAutoLevel = nil
+                }
+            }
         }
 
         autoLevelSeg.onSelectionChange = { [weak self] v in
@@ -171,18 +181,18 @@ final class StudioInspectorNSView: LeafFlippedView {
         }
         clearCropBtn.toolTip = L10n.t("清除当前页裁切框 (Delete)", "Clear page crop (Delete)")
         clearCropBtn.fixedWidth = 26
-        clearCropBtn.onClick = { [weak self] in self?.vm.setCrop(nil) }
+        clearCropBtn.onClick = { [weak self] in self?.vm.stageCrop(nil) }
 
         cropBtn.toolTip = L10n.t("在预览画布上拖拽框选页面裁切区域（快捷键 C，Delete 清除）", "Drag on canvas to crop page (C to toggle, Delete to clear)")
         cropBtn.onClick = { [weak self] in
             guard let self else { return }
-            self.vm.drawMode = (self.vm.drawMode == .crop) ? .none : .crop
+            if self.vm.drawMode == .crop { self.vm.finishDrawing() } else { self.vm.drawMode = .crop }
         }
 
         redetectBtn.toolTip = L10n.t("使用左侧栏所选检测引擎重新识别当前页插图区", "Re-detect image regions on this page using the sidebar engine")
         redetectBtn.onClick = { [weak self] in
             guard let self else { return }
-            self.vm.updateActiveOptions({ $0.mixedMode = "auto"; $0.mixedLayout = true }, recordUndo: false)
+            self.vm.updateActiveOptions({ $0.mixedMode = "auto"; $0.mixedLayout = true }, local: true)
             self.vm.drawMode = .none
             self.vm.analyzeCurrentPage()
         }
@@ -191,7 +201,7 @@ final class StudioInspectorNSView: LeafFlippedView {
             guard let self else { return }
             let entering = (self.vm.drawMode != .manualRegion)
             if entering {
-                self.vm.updateActiveOptions({ $0.mixedMode = "manual"; $0.mixedLayout = true }, recordUndo: false)
+                self.vm.updateActiveOptions({ $0.mixedMode = "manual"; $0.mixedLayout = true }, local: true)
             }
             self.vm.drawMode = entering ? .manualRegion : .none
         }
@@ -203,14 +213,14 @@ final class StudioInspectorNSView: LeafFlippedView {
             self?.vm.activeOptions.smoothRadius = Float(v * 0.075)
             self?.iaSmoothRow.valueLabel.stringValue = v < 0.5 ? L10n.t("关", "Off") : "\(Int(v.rounded()))"
         }
-        iaSmoothRow.slider.onCommit = { [weak self] in self?.vm.commitActiveOptionsChange() }
+        iaSmoothRow.slider.onCommit = { [weak self] in self?.vm.commitSlider(\.smoothRadius) }
 
         iaColorUpscaleRow.slider.onValueChanged = { [weak self] v in
             self?.vm.activeOptions.colorUpscale = v
             self?.vm.updateCurrentPageNativeDim()
             self?.iaColorUpscaleRow.valueLabel.stringValue = String(format: "%.1f×", v)
         }
-        iaColorUpscaleRow.slider.onCommit = { [weak self] in self?.vm.commitActiveOptionsChange() }
+        iaColorUpscaleRow.slider.onCommit = { [weak self] in self?.vm.commitSlider(\.colorUpscale) }
 
         smartPresetBtn.toolTip = L10n.t("按页面短边自动计算放大倍数（目标 2500px，1.0–3.0×）并设细节增强为 5", "Auto-compute upscale (target 2500px short edge, 1.0–3.0×) and set Detail to 5")
         smartPresetBtn.onClick = { [weak self] in self?.vm.applySmartPreset() }
@@ -223,34 +233,34 @@ final class StudioInspectorNSView: LeafFlippedView {
             self?.vm.activeOptions.smoothRadius = Float(v * 0.075)
             self?.smoothRow.valueLabel.stringValue = v < 0.5 ? L10n.t("关", "Off") : "\(Int(v.rounded()))"
         }
-        smoothRow.slider.onCommit = { [weak self] in self?.vm.commitActiveOptionsChange() }
+        smoothRow.slider.onCommit = { [weak self] in self?.vm.commitSlider(\.smoothRadius) }
 
         upscaleRow.slider.onValueChanged = { [weak self] v in
             self?.vm.activeOptions.upscale = v
             self?.vm.updateCurrentPageNativeDim()
             self?.upscaleRow.valueLabel.stringValue = String(format: "%.1f×", v)
         }
-        upscaleRow.slider.onCommit = { [weak self] in self?.vm.commitActiveOptionsChange() }
+        upscaleRow.slider.onCommit = { [weak self] in self?.vm.commitSlider(\.upscale) }
 
         detailRow.slider.onValueChanged = { [weak self] v in
             let iv = Int(v.rounded())
             self?.vm.activeOptions.detailEnhance = Float(iv)
             self?.detailRow.valueLabel.stringValue = iv == 0 ? L10n.t("关", "Off") : "\(iv)"
         }
-        detailRow.slider.onCommit = { [weak self] in self?.vm.commitActiveOptionsChange() }
+        detailRow.slider.onCommit = { [weak self] in self?.vm.commitSlider(\.detailEnhance) }
 
         sharpenRow.slider.onValueChanged = { [weak self] v in
             self?.vm.activeOptions.sharpen = Float(v)
             self?.sharpenRow.valueLabel.stringValue = v < 0.05 ? L10n.t("关", "Off") : String(format: "%.1f", v)
         }
-        sharpenRow.slider.onCommit = { [weak self] in self?.vm.commitActiveOptionsChange() }
+        sharpenRow.slider.onCommit = { [weak self] in self?.vm.commitSlider(\.sharpen) }
 
         denoiseRow.slider.onValueChanged = { [weak self] v in
             let iv = Int(v.rounded())
             self?.vm.activeOptions.denoise = iv
             self?.denoiseRow.valueLabel.stringValue = iv == 0 ? L10n.t("关", "Off") : "\(iv)"
         }
-        denoiseRow.slider.onCommit = { [weak self] in self?.vm.commitActiveOptionsChange() }
+        denoiseRow.slider.onCommit = { [weak self] in self?.vm.commitSlider(\.denoise) }
 
         thrPopUp.onSelectionChange = { [weak self] v in
             self?.vm.updateActiveOptions { $0.thrMode = v }
@@ -263,51 +273,51 @@ final class StudioInspectorNSView: LeafFlippedView {
             self?.vm.activeOptions.fixedThr = iv
             self?.fixedThrRow.valueLabel.stringValue = "\(iv)"
         }
-        fixedThrRow.slider.onCommit = { [weak self] in self?.vm.commitActiveOptionsChange() }
+        fixedThrRow.slider.onCommit = { [weak self] in self?.vm.commitSlider(\.fixedThr) }
 
         adaptWinRow.slider.onValueChanged = { [weak self] v in
             let iv = Int(v.rounded())
             self?.vm.activeOptions.adaptWin = iv
             self?.adaptWinRow.valueLabel.stringValue = "\(iv)"
         }
-        adaptWinRow.slider.onCommit = { [weak self] in self?.vm.commitActiveOptionsChange() }
+        adaptWinRow.slider.onCommit = { [weak self] in self?.vm.commitSlider(\.adaptWin) }
 
         adaptOffRow.slider.onValueChanged = { [weak self] v in
             let iv = Int(v.rounded())
             self?.vm.activeOptions.adaptOff = iv
             self?.adaptOffRow.valueLabel.stringValue = "\(iv)"
         }
-        adaptOffRow.slider.onCommit = { [weak self] in self?.vm.commitActiveOptionsChange() }
+        adaptOffRow.slider.onCommit = { [weak self] in self?.vm.commitSlider(\.adaptOff) }
 
         blurRow.slider.onValueChanged = { [weak self] v in
             self?.vm.activeOptions.blur = Float(v)
             self?.blurRow.valueLabel.stringValue = String(format: "%.2f", v)
         }
-        blurRow.slider.onCommit = { [weak self] in self?.vm.commitActiveOptionsChange() }
+        blurRow.slider.onCommit = { [weak self] in self?.vm.commitSlider(\.blur) }
 
         manualAngleRow.slider.onValueChanged = { [weak self] v in
             self?.vm.activeOptions.manualAngle = Float(v)
             self?.manualAngleRow.valueLabel.stringValue = String(format: "%.1f°", v)
         }
-        manualAngleRow.slider.onCommit = { [weak self] in self?.vm.commitActiveOptionsChange() }
+        manualAngleRow.slider.onCommit = { [weak self] in self?.vm.commitSlider(\.manualAngle) }
 
         sharpRadiusRow.slider.onValueChanged = { [weak self] v in
             self?.vm.activeOptions.sharpRadius = Float(v)
             self?.sharpRadiusRow.valueLabel.stringValue = String(format: "%.1f", v)
         }
-        sharpRadiusRow.slider.onCommit = { [weak self] in self?.vm.commitActiveOptionsChange() }
+        sharpRadiusRow.slider.onCommit = { [weak self] in self?.vm.commitSlider(\.sharpRadius) }
 
         brightnessRow.slider.onValueChanged = { [weak self] v in
             self?.vm.activeOptions.brightness = Float(v)
             self?.brightnessRow.valueLabel.stringValue = "\(Int(v.rounded()))"
         }
-        brightnessRow.slider.onCommit = { [weak self] in self?.vm.commitActiveOptionsChange() }
+        brightnessRow.slider.onCommit = { [weak self] in self?.vm.commitSlider(\.brightness) }
 
         contrastRow.slider.onValueChanged = { [weak self] v in
             self?.vm.activeOptions.contrast = Float(v)
             self?.contrastRow.valueLabel.stringValue = "\(Int(v.rounded()))"
         }
-        contrastRow.slider.onCommit = { [weak self] in self?.vm.commitActiveOptionsChange() }
+        contrastRow.slider.onCommit = { [weak self] in self?.vm.commitSlider(\.contrast) }
 
         applyRangeField.onTextChanged = { [weak self] txt in
             guard let self else { return }
@@ -362,7 +372,10 @@ final class StudioInspectorNSView: LeafFlippedView {
 
         // --- Page Header Card ---
         let headerCard = LeafCardView(spacing: 8)
-        let pageTopRow = NSStackView(views: [pageTitleLabel, NSView(), iaBtn])
+        let move = LeafTactileButton(title: L10n.t("移到最后", "Move to End"), tone: .secondary, horizontalPadding: 7) { [weak self] in
+            self?.vm.moveSelectedPagesToEnd()
+        }
+        let pageTopRow = NSStackView(views: [pageTitleLabel, NSView(), move, iaBtn])
         pageTopRow.orientation = .horizontal
         pageTopRow.alignment = .centerY
         pageTopRow.spacing = 6
@@ -666,7 +679,7 @@ final class StudioInspectorNSView: LeafFlippedView {
         mixedLayoutGroup.alphaValue = isMono ? 1.0 : 0.45
 
         let showMixedSub = opts.mixedLayout && isMono
-        clearCropBtn.isHidden = (opts.crop == nil)
+        clearCropBtn.isHidden = (vm.visibleCrop == nil)
         cropBtn.titleText = (vm.drawMode == .crop) ? L10n.t("完成裁切", "Done") : L10n.t("页面裁切", "Crop")
         cropBtn.tone = (vm.drawMode == .crop || opts.crop != nil) ? .active : .secondary
 

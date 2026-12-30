@@ -603,7 +603,8 @@ final class StageCanvasNSView: NSView {
             let w = abs(drawCurrentNorm.x - drawStartNorm.x)
             let h = abs(drawCurrentNorm.y - drawStartNorm.y)
             needsDisplay = true
-            if w >= 0.02 && h >= 0.02 {
+            let width = CGFloat(cgImage?.width ?? 1), height = CGFloat(cgImage?.height ?? 1)
+            if drawMode == .crop ? (w * width >= 8 && h * height >= 8) : (w >= 0.02 && h >= 0.02) {
                 let norm = NormalizedRect(x: Double(x0), y: Double(y0), w: Double(w), h: Double(h))
                 if drawMode == .crop {
                     onCommitCrop?(norm)
