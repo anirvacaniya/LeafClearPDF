@@ -85,18 +85,28 @@ resolve_signing_identity() {
   printf '%s' "-"
 }
 
+
 BUILD_TMP="$(mktemp -d /tmp/LeafClearPDF-build.XXXXXX)"
 trap 'rm -rf "$BUILD_TMP"' EXIT
 
 APP_BUNDLE="$BUILD_TMP/$APP_NAME.app"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 
-echo "==> Compiling C native cores (k_mt.c + image_dsp.c, -O3 -mcpu=native)..."
-clang -O3 -mcpu=native -Wall -Wextra -c "$ROOT/Engine/NativeCore/k_mt.c" -o "$BUILD_TMP/k_mt.o"
-clang -O3 -mcpu=native -Wall -Wextra -c "$ROOT/Engine/NativeCore/image_dsp.c" -o "$BUILD_TMP/image_dsp.o"
+echo "==> Compiling C native cores (k_mt.c + image_dsp.c + scan_image.c, -O3)..."
+source "$ROOT/Engine/NativeCore/compile_scan.sh"
+clang -O3 -Wall -Wextra -c "$ROOT/Engine/NativeCore/k_mt.c" -o "$BUILD_TMP/k_mt.o"
+clang -O3 -Wall -Wextra -c "$ROOT/Engine/NativeCore/image_dsp.c" -o "$BUILD_TMP/image_dsp.o"
+compile_scan "$BUILD_TMP/scan_image.o"
+
+if [[ -n "$JPEG_ARCHIVE" ]]; then
+  docs="$APP_BUNDLE/Contents/Resources/libjpeg-turbo"
+  mkdir -p "$docs"
+  cp "$JPEG_ROOT/LICENSE.md" "$JPEG_ROOT/share/doc/libjpeg-turbo/README.ijg" "$docs/"
+  echo "This software is based in part on the work of the Independent JPEG Group." > "$docs/NOTICE.txt"
+fi
 
 echo "==> Building $APP_NAME.app..."
-swiftc -O \
+swiftc -target "$LEAFCLEAR_TARGET" -O \
   -import-objc-header "$ROOT/Engine/NativeCore/LeafClearBridge.h" \
   "$ROOT/Engine/HardwareAccel.swift" \
   "$ROOT/Engine/ModelManager.swift" \
@@ -126,6 +136,7 @@ swiftc -O \
   "$ROOT/App/main.swift" \
   "$BUILD_TMP/k_mt.o" \
   "$BUILD_TMP/image_dsp.o" \
+  "$BUILD_TMP/scan_image.o" ${JPEG_ARCHIVE:+"$JPEG_ARCHIVE"} \
   -framework AppKit \
   -framework Foundation \
   -framework CoreGraphics \
@@ -143,6 +154,8 @@ if [[ -f "$ROOT/App/AppIcon.icns" ]]; then
   cp "$ROOT/App/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 fi
 
+cp "$ROOT/Vendor/pdf-lib/dist/pdf-lib.min.js" "$APP_BUNDLE/Contents/Resources/"
+cp "$ROOT/Vendor/pdf-lib/LICENSE.md" "$APP_BUNDLE/Contents/Resources/pdf-lib-LICENSE.md"
 SIGN_IDENTITY="$(resolve_signing_identity)"
 xattr -cr "$APP_BUNDLE" 2>/dev/null || true
 

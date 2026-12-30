@@ -3,5 +3,6 @@
 
 #include "k_mt.h"
 #include "image_dsp.h"
+#include "scan_image.h"
 
 #endif
