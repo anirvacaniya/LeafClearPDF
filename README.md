@@ -65,7 +65,7 @@ A fresh checkout supports `--safety` and `--stress`. The default, GUI and corpus
 ```bash
 bash build.sh            # Build and sign build/LeafClear PDF.app
 bash App/pack_icon.sh    # (Optional) Regenerate AppIcon.icns
-bash Tests/test.sh       # Run 39 native engine tests
+bash Tests/test.sh       # Run 43 native engine tests
 bash Tests/test.sh --gui # Run all engine tests + 33 pure AppKit GUI tests
 bash Tests/test.sh --safety # Run the protected-file, annotation and cancellation checks
 bash Tests/test.sh --corpus # Process all sample PDFs with all four tools and re-render every output page

@@ -66,7 +66,7 @@
 ```bash
 bash build.sh            # 编译并签名生成 build/LeafClear PDF.app
 bash App/pack_icon.sh    # （可选）重新生成应用图标 AppIcon.icns
-bash Tests/test.sh       # 运行 39 项原生引擎测试
+bash Tests/test.sh       # 运行 43 项原生引擎测试
 bash Tests/test.sh --gui # 运行全部引擎测试 + 33 项原生界面回归测试
 bash Tests/test.sh --safety # 单独验证加密、签名、批注和并发取消
 bash Tests/test.sh --corpus # 四种操作覆盖测试用例中的全部 PDF，逐页重读

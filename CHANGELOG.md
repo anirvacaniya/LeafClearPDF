@@ -1,5 +1,27 @@
 # LeafClear PDF 发布日志 / Release notes
 
+## v1.0.4 · Build 5
+
+### 中文
+
+- **黑白扫描**　修复部分扫描页导出后变成白页、页码或签名被误删的问题。对符合条件的整页单色图像直接读取原始像素。读到疑似空白页时重新绘制核对，读取失败且无法确认内容时停止导出并提示页码。
+- **旋转与纠偏**　修复 CPU 旋转时可能引发崩溃的内存错误。Metal 处理失败时，改从原图重新计算，避免重复旋转或调整色阶。
+- **并行处理**　保护 JBIG2 首次解码，后续解码与整页绘制可并行。关闭 IA 后，在 M4 上处理同一本书的前 30 页，中位耗时从串行修复版的 7.57 秒降至 3.16 秒。538 页整本输出与该对照版逐字节一致。
+- **缩放与压缩**　使用 macOS 系统缩放。关闭降噪时，JBIG2 有损编码不再额外删除孤立像素。新配置的 JPEG 质量默认为 85%，已有配置保留明确设置的数值。需要更小文件时，可将质量调低至 60%。
+- **版面模型**　更新 AI 模型下载地址，直接指向当前 GitHub 仓库。
+
+从 v1.0.2 升级还包括多文档状态隔离、书签跳转和批注位置修复、图片提取改进、部分导出防覆盖，以及加密和签名文档的保护措施。详见 [v1.0.3 修复记录](https://github.com/anirvacaniya/LeafClearPDF/blob/v1.0.4/docs/BUGFIXES-v1.0.3.zh-CN.md)。
+
+### English
+
+- **Monochrome scans** — Fixed blank output and missing page numbers or signatures on sparse pages. Eligible full-page images retain their original pixel grid. Suspect blanks are rendered again. If decoding fails and the page cannot be verified, export stops and reports its number.
+- **Rotation and deskew** — Fixed a CPU rotation memory error that could crash exports. If Metal fails, CPU processing restarts from the original pixels to avoid applying rotation or tone adjustments twice.
+- **Parallel processing** — The first JBIG2 read is synchronized. Subsequent decoding and page rendering can run concurrently. With IA disabled, median processing time for 30 pages on an M4 dropped from 7.57 seconds in the serialized test build to 3.16 seconds. The full 538-page output matched that build byte for byte.
+- **Scaling and compression** — Switched to native macOS scaling. Lossy JBIG2 no longer performs an extra isolated-pixel cleanup when denoising is off. New JPEG settings default to 85%. Saved values are preserved. For smaller files, try 60%.
+- **Layout model** — Model downloads now point directly to the current GitHub repository.
+
+Upgrading from v1.0.2 also brings better document isolation, more accurate bookmark and annotation placement, improved image extraction, safer partial exports, and safeguards for signed and encrypted PDFs.
+
 ## v1.0.3 · Build 4
 
 ### 中文
@@ -22,4 +44,4 @@
 
 The Apple silicon build targets macOS 13. All 39 engine and 33 offscreen UI tests passed. Across 19 web comparisons, all four structure outputs matched byte for byte. Binary pixel agreement across the seven scan cases ranged from 99.418% to 100%.
 
-[Earlier releases / 历史版本](https://github.com/akira304moto/LeafClearPDF/releases)
+[Earlier releases / 历史版本](https://github.com/anirvacaniya/LeafClearPDF/releases)
