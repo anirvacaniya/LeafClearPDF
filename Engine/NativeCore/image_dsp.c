@@ -741,6 +741,9 @@ static void despeck_u8(u8 *o, i32 w, i32 h, i32 k) {
  * 1:1 Port of v35.html otsu + paper-peak guards
  * ============================================================================ */
 static i32 otsu_threshold_guarded(const i32 hist[256], i32 n, float contrast_c) {
+  /* Already binary. A sparse signature or folio must not trip the blank-paper
+     heuristic. Explicit despeckling still runs after thresholding. */
+  if (hist[0] + hist[255] == n) return 128;
   double sum = 0.0;
   for (i32 i = 0; i < 256; i++) sum += (double)i * (double)hist[i];
   double sumB = 0.0, bestVar = -1.0;
@@ -997,9 +1000,8 @@ void lc_process_gray_pipeline(
     if (tmp_buf) {
       u8 paper = lc_paper_color_gray(cur, w, h);
       lc_rotate_gray(cur, tmp_buf, w, h, angle, paper);
-      u8 *swp = cur;
+      /* cur borrows the rotated buffer. Keep both allocation owners distinct. */
       cur = tmp_buf;
-      tmp_buf = swp;
     }
   }
 

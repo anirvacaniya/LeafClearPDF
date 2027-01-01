@@ -343,8 +343,17 @@ final class HardwareAccel {
               let bufE = needDog ? dev.makeBuffer(length: fLen, options: .storageModeShared) : bufA,
               let cmd = queue.makeCommandBuffer() else { return nil }
 
+        var encodingFailed = false
+        func makeEncoder() -> MTLComputeCommandEncoder? {
+            guard !encodingFailed, let encoder = cmd.makeComputeCommandEncoder() else {
+                encodingFailed = true
+                return nil
+            }
+            return encoder
+        }
+
         func dispatch1D(_ pipe: MTLComputePipelineState, count: Int, encode: (MTLComputeCommandEncoder) -> Void) {
-            guard let enc = cmd.makeComputeCommandEncoder() else { return }
+            guard let enc = makeEncoder() else { return }
             enc.setComputePipelineState(pipe)
             encode(enc)
             let tg = min(pipe.maxTotalThreadsPerThreadgroup, 256)
@@ -362,7 +371,7 @@ final class HardwareAccel {
             var bp = BoxParams(width: Int32(width), height: Int32(height), ri: ri, frac: frac, invArea: invArea)
 
             let tgH = min(pBoxH.maxTotalThreadsPerThreadgroup, 64)
-            if let enc = cmd.makeComputeCommandEncoder() {
+            if let enc = makeEncoder() {
                 enc.setComputePipelineState(pBoxH)
                 enc.setBuffer(srcBuf, offset: 0, index: 0)
                 enc.setBuffer(bufT, offset: 0, index: 1)
@@ -372,7 +381,7 @@ final class HardwareAccel {
                 enc.endEncoding()
             }
             let tgV = min(pBoxV.maxTotalThreadsPerThreadgroup, 64)
-            if let enc = cmd.makeComputeCommandEncoder() {
+            if let enc = makeEncoder() {
                 enc.setComputePipelineState(pBoxV)
                 enc.setBuffer(bufT, offset: 0, index: 0)
                 enc.setBuffer(dstBuf, offset: 0, index: 1)
@@ -381,7 +390,7 @@ final class HardwareAccel {
                                     threadsPerThreadgroup: MTLSize(width: tgV, height: 1, depth: 1))
                 enc.endEncoding()
             }
-            if let enc = cmd.makeComputeCommandEncoder() {
+            if let enc = makeEncoder() {
                 enc.setComputePipelineState(pBoxH)
                 enc.setBuffer(dstBuf, offset: 0, index: 0)
                 enc.setBuffer(bufT, offset: 0, index: 1)
@@ -390,7 +399,7 @@ final class HardwareAccel {
                                     threadsPerThreadgroup: MTLSize(width: tgH, height: 1, depth: 1))
                 enc.endEncoding()
             }
-            if let enc = cmd.makeComputeCommandEncoder() {
+            if let enc = makeEncoder() {
                 enc.setComputePipelineState(pBoxV)
                 enc.setBuffer(bufT, offset: 0, index: 0)
                 enc.setBuffer(dstBuf, offset: 0, index: 1)
@@ -476,8 +485,10 @@ final class HardwareAccel {
             enc.setBytes(&tp, length: MemoryLayout<ToneParam>.stride, index: 2)
         }
 
+        guard !encodingFailed else { return nil }
         cmd.commit()
         cmd.waitUntilCompleted()
+        guard cmd.status == .completed else { return nil }
 
         var out = [UInt8](repeating: 255, count: n)
         out.withUnsafeMutableBytes { dst in

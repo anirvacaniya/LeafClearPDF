@@ -122,7 +122,8 @@ final class StudioInspectorNSView: LeafFlippedView {
             options: [(L10n.t("JBIG2（无损）", "JBIG2 (Lossless)"), "jbig2_lossless"), (L10n.t("JBIG2（有损·符号字典）", "JBIG2 (Lossy · Symbol Dict)"), "jbig2_lossy"), ("CCITT G4", "ccitt_g4")],
             selection: vm.activeOptions.monoCodec
         )
-        self.jpegQualityRow = LeafSliderRow(title: L10n.t("JPEG 质量", "JPEG Qual"), valueText: "60%", min: 30, max: 95, step: 1, value: 60, defaultValue: 60, labelWidth: L10n.isChinese ? 66 : 74, onValueChanged: { _ in }, onCommit: {})
+        let defaultQuality = (ScanExportOptions.defaultJPEGQuality * 100).rounded()
+        self.jpegQualityRow = LeafSliderRow(title: L10n.t("JPEG 质量", "JPEG Qual"), valueText: "\(Int(defaultQuality))%", min: 30, max: 95, step: 1, value: defaultQuality, defaultValue: defaultQuality, labelWidth: L10n.isChinese ? 66 : 74, onValueChanged: { _ in }, onCommit: {})
         self.uniformWidthRow = LeafToggleRow(title: L10n.t("统一页面宽度", "Uniform Page Width"), isOn: vm.activeOptions.uniformWidth) { _ in }
         self.embedOCRRow = LeafToggleRow(title: L10n.t("嵌入 OCR 文字层", "Embed OCR Text Layer"), isOn: vm.activeOptions.embedOCRText) { _ in }
 

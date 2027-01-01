@@ -344,6 +344,98 @@ struct LeafClearTestMain {
         }
     }
 
+    static func verifyScanFidelity() throws {
+        print("[Test 40] Native 1-bit export, sparse ink, confirmed blank and failed reads")
+        let w = 513, h = 512
+        let blank = [UInt8](repeating: 255, count: w*h)
+        var sparse = blank
+        for x in stride(from: 32, through: 480, by: 32) { sparse[180*w+x] = 0 }
+        sparse[200*w+w-1] = 0
+        let recovered = try ScanPipeline.checkedMonoPixels(decoded: blank, pageNumber: 1) { sparse }
+        assertTrue(recovered == sparse, "40: white first read hid ink on redraw")
+        let retry = try ScanPipeline.checkedMonoPixels(decoded: nil, pageNumber: 1) { sparse }
+        assertTrue(retry == sparse, "40: failed to recover unreadable image")
+        do {
+            _ = try ScanPipeline.checkedMonoPixels(decoded: nil, pageNumber: 1) { blank }
+            assertTrue(false, "40: unreadable image accepted as blank")
+        } catch { assertTrue((error as NSError).code == 54, "40: wrong read error") }
+        let src = tmpOut.appendingPathComponent("sparse.pdf")
+        let originals = [sparse, blank, sparse]
+        let pages = try originals.map { pixels -> PDFOutputPage in
+            let bytes = try ScanPipeline.encodeJBIG2(binarized: pixels, width: w, height: h, lossy: false)
+            return PDFOutputPage(pageWidthPt: Double(w), pageHeightPt: Double(h),
+                                 image: .jbig2(data: bytes, width: w, height: h))
+        }
+        try NativePDFWriter.write(pages: pages, bookmarks: [], to: src)
+        for codec in ["jbig2_lossless", "ccitt_g4"] {
+            var opts = ScanExportOptions()
+            opts.monoCodec = codec
+            let dest = tmpOut.appendingPathComponent("sparse-\(codec).pdf")
+            _ = try ScanPipeline.exportProcessedPDF(sourceURL: src, outputURL: dest, options: opts, bookmarks: [])
+            let doc = CGPDFDocument(dest as CFURL)!
+            assertTrue(doc.numberOfPages == 3, "40: sparse page count")
+            for (i, pixels) in originals.enumerated() {
+                let out = ScanPipeline.extractStandalone1BitImage(from: doc.page(at: i+1)!)
+                assertTrue(out?.gray == pixels, "40: \(codec) lost sparse ink or changed blank page \(i+1)")
+            }
+        }
+
+        print("[Test 41] Lossy scan respects disabled denoise and explicit JPEG quality")
+        var pattern = sparse
+        for y in 30..<90 { for x in 30..<90 { pattern[y*w+x] = 0 } }
+        let scan = try ScanPipeline.encodeJBIG2(binarized: pattern, width: w, height: h, lossy: true)
+        let lossy = tmpOut.appendingPathComponent("lossy-dots.pdf")
+        let page = PDFOutputPage(pageWidthPt: Double(w), pageHeightPt: Double(h),
+                                 image: .jbig2(data: scan, width: w, height: h))
+        try NativePDFWriter.write(pages: [page], bookmarks: [], to: lossy)
+        let doc = CGPDFDocument(lossy as CFURL)!
+        let decoded = ScanPipeline.extractStandalone1BitImage(from: doc.page(at: 1)!)
+        for x in stride(from: 32, through: 480, by: 32) {
+            assertTrue(decoded?.gray[180*w+x] == 0, "41: isolated ink lost at x=\(x)")
+        }
+        let saved = try JSONDecoder().decode(ScanExportOptions.self, from: Data(#"{"jpegQuality":0.60}"#.utf8))
+        assertTrue(saved.jpegQuality == 0.60 && ScanExportOptions().jpegQuality == 0.85, "41: JPEG setting changed")
+
+        print("[Test 42] CPU manual rotation and multi-page automatic deskew")
+        var opts = ScanExportOptions()
+        opts.hardwareAccel = "cpu"
+        opts.manualAngle = -4
+        var angle: Float = 0
+        let rotated = ScanPipeline.processGrayWithHardware(gray: pattern, w: w, h: h, options: opts, appliedAngle: &angle)
+        assertTrue(angle == -4 && rotated != pattern && rotated.contains(0), "42: CPU rotation did not run")
+        let rot = URL(fileURLWithPath: testDir).appendingPathComponent("旋转测试.pdf")
+        if !isDataless(rot.path) {
+            opts.manualAngle = 0
+            opts.autoRotate = true
+            let dest = tmpOut.appendingPathComponent("deskew.pdf")
+            let result = try ScanPipeline.exportProcessedPDF(sourceURL: rot, outputURL: dest, options: opts, bookmarks: [])
+            assertTrue(result.pageCount == 5, "42: missing deskew output")
+            for n in 1...5 {
+                let gray = renderPageGray(dest, page: n)?.0
+                assertTrue(gray?.contains(where: { $0 < 128 }) == true, "42: empty deskew page \(n)")
+            }
+        }
+    }
+
+    // Run before any other fixture touches the process-wide Quartz JBIG2 decoder.
+    static func verifyConcurrentJBIG2Start() {
+        let dir = URL(fileURLWithPath: testDir)
+        let source = dir.appendingPathComponent("压缩测试-JBIG2无损.pdf")
+        let reference = dir.appendingPathComponent("压缩测试-CCITT.pdf")
+        guard !isDataless(source.path), !isDataless(reference.path) else { return }
+        print("[Test 43] Concurrent cold JBIG2 reads against independent G4 pixels")
+        let g4 = CGPDFDocument(reference as CFURL)!
+        let expected = (1...3).map { ScanPipeline.extractStandalone1BitImage(from: g4.page(at: $0)!)!.gray }
+        DispatchQueue.concurrentPerform(iterations: 12) { i in
+            autoreleasepool {
+                let doc = CGPDFDocument(source as CFURL)!
+                let index = i % expected.count
+                let pixels = ScanPipeline.extractStandalone1BitImage(from: doc.page(at: index+1)!)
+                assertTrue(pixels?.gray == expected[index], "43: concurrent JBIG2 read lost pixels")
+            }
+        }
+    }
+
     static func main() throws {
         setbuf(stdout, nil)
         if let mode = CommandLine.arguments.dropFirst().first {
@@ -363,8 +455,11 @@ struct LeafClearTestMain {
             VisionIntelligence.reloadLayoutModel()
         }
 
+        let requireHardware = ProcessInfo.processInfo.environment["LEAFCLEAR_REQUIRE_HARDWARE"] == "1"
         print("=== LeafClear PDF Native Engine Test Suite ===")
         print("CPU cores: \(ProcessInfo.processInfo.activeProcessorCount)")
+
+        verifyConcurrentJBIG2Start()
 
         // 1. Multi-core k_mt.c + ScanPipeline + PDFWriter on 大页面1-17测速.pdf
         let speedPDF = URL(fileURLWithPath: "\(testDir)/大页面1-17测速.pdf")
@@ -985,6 +1080,10 @@ struct LeafClearTestMain {
         do {
             print("\n[Test 16] Metal GPU DSP (Fused Tone+DoG) + Vision ANE Layout & Searchable OCR")
             let hw = HardwareAccel.shared
+            if requireHardware {
+                assertTrue(hw.metalAvailable && !isDataless(regionPDF.path) && !isDataless(speedPDF.path),
+                           "16: hardware checks require Metal and local layout/OCR samples")
+            }
             print("  Hardware backend: \(hw.deviceName) (Metal=\(hw.metalAvailable))")
 
             // 16a: Metal Fused Tone + DoG consistency & speed vs C CPU
@@ -1004,6 +1103,7 @@ struct LeafClearTestMain {
             if let mtlOut = hw.applyFusedToneDoGGray(synthGray, width: gw, height: gh, detailEnhance: 3.0, sharpen: 0.4, sharpRadius: 1.5, brightness: 12, contrast: 25) {
                 gpuTone = mtlOut
             } else {
+                assertTrue(!requireHardware, "16a: Metal did not complete")
                 var fallbackOpts = ScanExportOptions()
                 fallbackOpts.mode = "gray"
                 fallbackOpts.detailEnhance = 3.0
@@ -1035,6 +1135,12 @@ struct LeafClearTestMain {
                     }
                 }
                 assertTrue(VisionIntelligence.isDocLayoutModelAvailable, "16b: PPDocLayoutV4.mlmodelc not found")
+                if requireHardware {
+                    // This overload returns nil on model failure instead of using heuristics.
+                    let image = [UInt8](repeating: 255, count: 800 * 800 * 4)
+                    assertTrue(VisionIntelligence.detectImageRegionsANE(rgba800: image) != nil,
+                               "16b: Core ML prediction unavailable")
+                }
                 let docInfo = try DocumentStore.shared.open(url: regionPDF)
                 let tAne0 = DispatchTime.now().uptimeNanoseconds
                 var aneImagePages = 0
@@ -1227,6 +1333,7 @@ struct LeafClearTestMain {
                 print(String(format: "  Metal vs C (1024x1024, upscale=1.5): NCC=%.5f, dMean=%.3f", ncc, dMean))
                 assertTrue(ncc >= 0.999 && dMean <= 1.0, "20: Metal vs C parity degraded (NCC=\(ncc), dMean=\(dMean))")
             } else {
+                assertTrue(!requireHardware, "20: missing Metal result")
                 print("  (Metal unavailable in sandbox, skipped GPU check)")
             }
         }
@@ -1489,9 +1596,10 @@ struct LeafClearTestMain {
             print("  Verified streaming ImageExtractor (21 items) and atomic NativePDFWriter overwrite.")
         }
 
+        try verifyScanFidelity()
         try verifyExportRegressions()
         try verifyWebRegressions()
         try verifyDocumentSafety()
-        print("\nALL 39 LEAFCLEAR PDF NATIVE ENGINE TESTS PASSED.")
+        print("\nALL 43 LEAFCLEAR PDF NATIVE ENGINE TESTS PASSED.")
     }
 }

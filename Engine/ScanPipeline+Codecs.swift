@@ -136,17 +136,9 @@ extension ScanPipeline {
                 free(workPtr)
                 free(outPtr)
             }
-            // The scan tool removes isolated pixels before symbol clustering.
-            // Structure optimization already handles its separate denoise option.
-            var pixels = binarized
-            if !structure {
-                pixels.withUnsafeMutableBufferPointer { dst in
-                    binarized.withUnsafeBufferPointer { src in
-                        lc_denoise(src.baseAddress, dst.baseAddress, Int32(width), Int32(height))
-                    }
-                }
-            }
-            let len = pixels.withUnsafeBufferPointer { px in
+            // The scan pipeline and structure tool each apply the requested
+            // denoise setting before encoding. Keep isolated marks when it is off.
+            let len = binarized.withUnsafeBufferPointer { px in
                 Int(lc_jb2sym(px.baseAddress, Int32(width), Int32(height), workPtr, Int32(workCap), outPtr, Int32(outCap)))
             }
             if len > 0 {

@@ -273,7 +273,7 @@ extension ScanPipeline {
     static func detectIAMaskPolarityFast(from cgPage: CGPDFPage) -> (width: Int, height: Int, hi: Bool)? {
         guard let plan = planIAMask(for: cgPage) else { return nil }
         var fmt: CGPDFDataFormat = .raw
-        guard let cfData = CGPDFStreamCopyData(plan.stream, &fmt) else { return nil }
+        guard let cfData = copyImageData(plan.stream, &fmt) else { return nil }
         let data = cfData as Data
         if fmt != .jpegEncoded && fmt != .JPEG2000 && plan.bpc == 1 {
             let hi = detectPacked1BitBorderPolarity(data: data, width: plan.width, height: plan.height)
@@ -294,7 +294,7 @@ extension ScanPipeline {
     static func extractIAMaskLayerWithPolarity(from cgPage: CGPDFPage) -> (gray: [UInt8], width: Int, height: Int, hi: Bool)? {
         guard let plan = planIAMask(for: cgPage) else { return nil }
         var fmt: CGPDFDataFormat = .raw
-        guard let cfData = CGPDFStreamCopyData(plan.stream, &fmt) else { return nil }
+        guard let cfData = copyImageData(plan.stream, &fmt) else { return nil }
         let data = cfData as Data
 
         var g: [UInt8]
@@ -434,11 +434,43 @@ extension ScanPipeline {
         return unpackMono(image)
     }
 
+    /// Only bypass PDF drawing for a single unmasked 1-bit image whose
+    /// placement and pixel grid exactly match the requested output.
+    static func nativeMonoPixels(_ page: CGPDFPage, width: Int, height: Int,
+                                 pageNumber: Int) throws -> [UInt8]? {
+        guard let image = fullPageImage(page), image.bits == 1,
+              image.width == width, image.height == height else { return nil }
+        return try checkedMonoPixels(decoded: unpackMono(image)?.gray, pageNumber: pageNumber) {
+            var pixels = [UInt8](repeating: 255, count: width * height)
+            let ok = pixels.withUnsafeMutableBytes { buf in
+                guard let ctx = CGContext(data: buf.baseAddress, width: width, height: height,
+                    bitsPerComponent: 8, bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(),
+                    bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+                drawPDFPage(page, into: ctx, pixelWidth: width, pixelHeight: height, crisp1Bit: true)
+                return true
+            }
+            return ok ? pixels : nil
+        }
+    }
+
+    /// Quartz drawing can silently leave a white buffer. Verify suspect blank
+    /// decodes via the separate page renderer, and fail closed on decode errors.
+    static func checkedMonoPixels(decoded: [UInt8]?, pageNumber: Int,
+                                  redraw: () -> [UInt8]?) throws -> [UInt8] {
+        if let decoded, decoded.contains(where: { $0 != 255 }) { return decoded }
+        if let rendered = redraw(), decoded != nil || rendered.contains(where: { $0 != 255 }) {
+            return rendered
+        }
+        throw NSError(domain: "LeafClearPDF", code: 54, userInfo: [
+            NSLocalizedDescriptionKey: "无法确认第 \(pageNumber) 页的黑白图像是否为空，已停止导出"
+        ])
+    }
+
     private static func unpackMono(_ image: PageImage) -> (gray: [UInt8], width: Int, height: Int)? {
         let width = image.width, height = image.height
         guard width <= Int(Int32.max) / height else { return nil }
         var fmt: CGPDFDataFormat = .raw
-        guard let cfData = CGPDFStreamCopyData(image.stream, &fmt), fmt == .raw else { return nil }
+        guard let cfData = copyImageData(image.stream, &fmt), fmt == .raw else { return nil }
         let data = cfData as Data
         let rowBytes = (width + 7) / 8
         guard height <= data.count / rowBytes else { return nil }

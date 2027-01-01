@@ -6,5 +6,4 @@
 // The caller applies the page rotation when drawing.
 CGImageRef lc_copy_page_scan(CGPDFPageRef page) CF_RETURNS_RETAINED;
 CFDataRef lc_copy_jpeg(const uint8_t *rgba, int width, int height, int quality) CF_RETURNS_RETAINED;
-bool lc_draw_resampled_scan(CGImageRef image, CGContextRef ctx, int rotation);
 #endif

@@ -122,7 +122,7 @@ enum ImageExtractor {
                         skippedSmall += 1
                     } else {
                         var format = CGPDFDataFormat.raw
-                        if let cfData = CGPDFStreamCopyData(stream, &format) {
+                        if let cfData = ScanPipeline.copyImageData(stream, &format) {
                             let data = cfData as Data
                             imgIndexOnPage += 1
                             let baseName = String(format: "p%04d_img%02d_%dx%d", pageIdx, imgIndexOnPage, Int(wInt), Int(hInt))

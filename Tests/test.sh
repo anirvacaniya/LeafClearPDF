@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Set LEAFCLEAR_REQUIRE_HARDWARE=1 to reject Metal or Core ML fallback.
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_DIR="$(mktemp -d /tmp/LeafClearPDF-tests.XXXXXX)"
@@ -50,7 +51,7 @@ if [[ "${1:-}" == "--corpus" || "${1:-}" == "--stress" || "${1:-}" == "--safety"
   exit
 fi
 
-echo "==> Running native engine test suite (39 tests)..."
+echo "==> Running native engine test suite (43 tests)..."
 "$OUT_DIR/leafclear-tests"
 
 if [[ "${1:-}" == "--gui" ]]; then

@@ -223,7 +223,7 @@ extension AppViewModel {
         o.denoise = max(0, min(5, o.denoise))
         o.upscale = max(1.0, min(3.0, o.upscale.isFinite ? o.upscale : 1.0))
         o.colorUpscale = max(0.1, min(2.0, o.colorUpscale.isFinite ? o.colorUpscale : 1.0))
-        o.jpegQuality = max(0.30, min(0.95, o.jpegQuality.isFinite ? o.jpegQuality : 0.60))
+        o.jpegQuality = max(0.30, min(0.95, o.jpegQuality.isFinite ? o.jpegQuality : ScanExportOptions.defaultJPEGQuality))
         o.dpi = min(2400, max(0, o.dpi))
         o.protectedRegions = o.protectedRegions.compactMap {
             let region = NormalizedRect(points: $0.quadPoints)

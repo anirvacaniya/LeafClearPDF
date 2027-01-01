@@ -1,4 +1,5 @@
 import Foundation
+import os
 import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
@@ -111,7 +112,8 @@ struct ScanExportOptions: Codable, Equatable {
     // Export settings: dpi == 0 means native embedded image resolution (zero downsampling, matching v35.html)
     var dpi: Double = 0.0
     var monoCodec: String = "jbig2_lossless" // "jbig2_lossless" | "jbig2_lossy" | "ccitt_g4"
-    var jpegQuality: Double = 0.60
+    static let defaultJPEGQuality = 0.85
+    var jpegQuality: Double = ScanExportOptions.defaultJPEGQuality
     var uniformWidth: Bool = true
     var writeBookmarks: Bool = true
     var pageRange: String = ""
@@ -165,7 +167,7 @@ struct ScanExportOptions: Codable, Equatable {
         embedOCRText = try c.decodeIfPresent(Bool.self, forKey: .embedOCRText) ?? false
         dpi = try c.decodeIfPresent(Double.self, forKey: .dpi) ?? 0.0
         monoCodec = try c.decodeIfPresent(String.self, forKey: .monoCodec) ?? "jbig2_lossless"
-        jpegQuality = try c.decodeIfPresent(Double.self, forKey: .jpegQuality) ?? 0.60
+        jpegQuality = try c.decodeIfPresent(Double.self, forKey: .jpegQuality) ?? Self.defaultJPEGQuality
         uniformWidth = try c.decodeIfPresent(Bool.self, forKey: .uniformWidth) ?? true
         writeBookmarks = try c.decodeIfPresent(Bool.self, forKey: .writeBookmarks) ?? true
         pageRange = try c.decodeIfPresent(String.self, forKey: .pageRange) ?? ""
@@ -487,7 +489,9 @@ enum ScanPipeline {
         }
 
         var processed = [UInt8](repeating: 255, count: n)
-        working.withUnsafeBufferPointer { s in
+        // A failed GPU submission may already have rotated and levelled working.
+        // Restart from the original pixels so the C path applies each step once.
+        gray.withUnsafeBufferPointer { s in
             processed.withUnsafeMutableBufferPointer { d in
                 lc_process_gray_pipeline(s.baseAddress, d.baseAddress, Int32(w), Int32(h), &paramsCopy, &appliedAngle)
             }
@@ -741,6 +745,65 @@ enum ScanPipeline {
         return (sc, w, h, max(0.1, u))
     }
 
+    // On a cold process, concurrent first reads inside Quartz's JBIG2
+    // filter can crash or return empty pixels. Bootstrap one actual stream.
+    // The ready flag never guards page drawing or subsequent decoding.
+    private static let jbig2Ready = OSAllocatedUnfairLock(initialState: false)
+
+    private static func usesJBIG2(_ dict: CGPDFDictionaryRef) -> Bool {
+        var name: UnsafePointer<CChar>?
+        if CGPDFDictionaryGetName(dict, "Filter", &name), let name {
+            return String(cString: name) == "JBIG2Decode"
+        }
+        var array: CGPDFArrayRef?
+        guard CGPDFDictionaryGetArray(dict, "Filter", &array), let array else { return false }
+        for i in 0..<CGPDFArrayGetCount(array) {
+            if CGPDFArrayGetName(array, i, &name), let name, String(cString: name) == "JBIG2Decode" {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func startJBIG2IfNeeded(_ stream: CGPDFStreamRef, _ format: inout CGPDFDataFormat) -> CFData? {
+        jbig2Ready.withLockUnchecked { ready in
+            guard !ready else { return nil }
+            let data = CGPDFStreamCopyData(stream, &format)
+            ready = data.map { CFDataGetLength($0) > 0 } ?? false
+            return data
+        }
+    }
+
+    static func copyImageData(_ stream: CGPDFStreamRef, _ format: inout CGPDFDataFormat) -> CFData? {
+        if let dict = CGPDFStreamGetDictionary(stream), usesJBIG2(dict),
+           let first = startJBIG2IfNeeded(stream, &format) {
+            return first
+        }
+        return CGPDFStreamCopyData(stream, &format)
+    }
+
+    private static func preparePageDecoder(_ page: CGPDFPage) {
+        guard !jbig2Ready.withLock({ $0 }), let dict = page.dictionary else { return }
+        var candidate: CGPDFStreamRef?
+        walkImageXObjects(in: dict, maxDepth: 3) { stream, image in
+            guard candidate == nil else { return }
+            if usesJBIG2(image) { candidate = stream; return }
+            for key in ["Mask", "SMask"] {
+                var mask: CGPDFStreamRef?
+                if CGPDFDictionaryGetStream(image, key, &mask), let mask,
+                   let sd = CGPDFStreamGetDictionary(mask), usesJBIG2(sd) {
+                    candidate = mask
+                    return
+                }
+            }
+        }
+        guard let candidate else { return }
+        // Several workers may discover a mask at once. Only the first needs
+        // to decode it separately before Quartz can draw pages in parallel.
+        var format = CGPDFDataFormat.raw
+        _ = startJBIG2IfNeeded(candidate, &format)
+    }
+
     /// Draws `cgPage` into `ctx` filling `(0, 0, pixelWidth, pixelHeight)` while honoring `/CropBox` and `/Rotate`.
     static func drawPDFPage(_ cgPage: CGPDFPage, into ctx: CGContext, pixelWidth: Int, pixelHeight: Int, crisp1Bit: Bool = false) {
         let (visW, visH) = visiblePageSize(cgPage: cgPage)
@@ -759,11 +822,9 @@ enum ScanPipeline {
         )
         ctx.concatenate(t1x)
         if !crisp1Bit, pixelWidth * pixelHeight >= 2_000_000, let scan = lc_copy_page_scan(cgPage) {
-            let angle = (cgPage.rotationAngle % 360 + 360) % 360
-            if !lc_draw_resampled_scan(scan, ctx, angle) {
-                ctx.draw(scan, in: cgPage.getBoxRect(.cropBox))
-            }
+            ctx.draw(scan, in: cgPage.getBoxRect(.cropBox))
         } else {
+            preparePageDecoder(cgPage)
             ctx.drawPDFPage(cgPage)
         }
         ctx.restoreGState()
@@ -1109,9 +1170,15 @@ enum ScanPipeline {
         let needsRGBA = detectInline || !crisp1Bit || options.mode == "orig" || !activeRegions.isEmpty
 
         var rgba: [UInt32] = []
-        var gray = [UInt8](repeating: 255, count: n)
-
-        if needsRGBA {
+        var gray: [UInt8]
+        if crisp1Bit, let pixels = try nativeMonoPixels(cgPage, width: w, height: h, pageNumber: pageNumber) {
+            gray = pixels
+            if needsRGBA {
+                // RGBA bytes in memory on little-endian macOS.
+                rgba = pixels.map { 0xff000000 | (UInt32($0) * 0x010101) }
+            }
+        } else if needsRGBA {
+            gray = [UInt8](repeating: 255, count: n)
             rgba = [UInt32](repeating: 0xFFFFFFFF, count: n)
             let cs = CGColorSpaceCreateDeviceRGB()
             let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
@@ -1136,6 +1203,7 @@ enum ScanPipeline {
                 }
             }
         } else {
+            gray = [UInt8](repeating: 255, count: n)
             let cs = CGColorSpaceCreateDeviceGray()
             let rendered: Bool = gray.withUnsafeMutableBytes { buf in
                 guard let ctx = CGContext(
