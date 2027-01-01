@@ -2,7 +2,7 @@
 
 English | [中文](README_ZH.md)
 
-[Release notes](CHANGELOG.md)
+[Release notes](https://github.com/anirvacaniya/LeafClearPDF/releases)
 
 **LeafClear PDF** is a native macOS desktop app for processing scanned books and archival PDFs. It requires no separate runtime installation and handles scan enhancement, JBIG2/CCITT compression, lossless bookmark editing, structure optimization, and raw image extraction.
 
