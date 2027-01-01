@@ -2,7 +2,7 @@
 
 [English](README.md) | 中文
 
-[发布日志](CHANGELOG.md) · [v1.0.3 修复明细与复测步骤](docs/BUGFIXES-v1.0.3.zh-CN.md)
+[发布日志](CHANGELOG.md)
 
 **LeafClear PDF** 是一款专为 macOS 打造的扫描书籍与 PDF 处理桌面应用，无需另装运行环境，适合古籍、扫描书、学术 PDF 的清晰化、瘦身、目录整理与原图提取。
 
