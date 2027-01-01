@@ -951,7 +951,7 @@ final class NativeGUITestRunner: NSObject, NSApplicationDelegate {
         let hadOrigModel = fm.fileExists(atPath: srcModelURL.appendingPathComponent("weights/weight.bin").path)
 
         let dlURL = ModelManager.layoutModelDownloadURL
-        assertTrue(dlURL.scheme == "https" && dlURL.host == "github.com" && dlURL.path.contains("/akira304moto/LeafClearPDF/raw/main/Models/PPDocLayoutV4-mlmodelc.zip"),
+        assertTrue(dlURL.scheme == "https" && dlURL.host == "github.com" && dlURL.path.contains("/anirvacaniya/LeafClearPDF/raw/main/Models/PPDocLayoutV4-mlmodelc.zip"),
                    "Unexpected model download URL: \(dlURL.absoluteString)")
 
         // 1. Clean initial state

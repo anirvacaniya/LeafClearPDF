@@ -10,7 +10,7 @@ final class ModelManager: NSObject, URLSessionDownloadDelegate {
     static let didChangeNotification = Notification.Name("LeafClearModelManagerDidChange")
 
     static let layoutModelName = "PPDocLayoutV4.mlmodelc"
-    static let githubRepo = "akira304moto/LeafClearPDF"
+    static let githubRepo = "anirvacaniya/LeafClearPDF"
     static let releaseAssetName = "PPDocLayoutV4-mlmodelc.zip"
 
     static var layoutModelDownloadURL: URL {
